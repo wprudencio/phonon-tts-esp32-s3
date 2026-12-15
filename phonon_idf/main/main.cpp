@@ -104,6 +104,7 @@ extern "C" void app_main(void) {
     else if (countdown == 0) stop = true;
     else { countdown--; stop = false; }
     if (stop) break;
+    vTaskDelay(1); // yield to IDLE0 so the task watchdog is fed
   }
   printf("PCM_DONE samples=%d\n", stored);
   fflush(stdout);

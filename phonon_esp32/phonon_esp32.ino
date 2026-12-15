@@ -159,6 +159,7 @@ static void tts_task(void* arg) {
     Serial.flush();
     Serial.write((const uint8_t*)pcm16, FRAME_SAMPLES * 2);
     Serial.flush();
+    vTaskDelay(1); // yield to IDLE1 so the task watchdog is fed
   }
   Serial.println("\nPCM_DONE");
   Serial.flush();
