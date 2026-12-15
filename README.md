@@ -21,12 +21,11 @@ afplay esp32_i_finished_the_work_go_ahead.wav
 
 | 🗣️ Text | ▶️ Play | ⏱️ Audio | 🔌 On ESP32-S3 |
 |---|---|---:|---:|
-| Hello from Phonon. | [▶️ Play](esp32_output.wav) | 1.12 s | ~106 s |
-| I finished the work | [▶️ Play](esp32_i_finished_the_work.wav) | 1.76 s | ~171 s |
 | I finished the work! Go ahead! | [▶️ Play](esp32_i_finished_the_work_go_ahead.wav) | 2.08 s | ~210 s |
-| Full blog-post text (228 words) | [▶️ Play](long_text_output.wav) | 91.76 s | est. 1.5–2.5 h 🐌 |
-
-💻 Host C++ engine generated the 91.76 s long text in ~85 s. Gradium's Rust reference runtime (`long_text_reference.wav`) did it in ~10.5 s.
+| The coffee is ready! | [▶️ Play](esp32_the_coffee_is_ready.wav) | 1.84 s | ~181 s |
+| Oops, wrong button! | [▶️ Play](esp32_oops_wrong_button.wav) | 1.84 s | ~182 s |
+| The cat is plotting again! | [▶️ Play](esp32_the_cat_is_plotting_again.wav) | 1.76 s | ~173 s |
+| Lunch is on me today! | [▶️ Play](esp32_lunch_is_on_me_today.wav) | 1.68 s | ~163 s |
 
 ## 🚀 Quick start
 

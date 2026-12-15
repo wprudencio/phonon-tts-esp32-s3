@@ -39,7 +39,8 @@ extern "C" void app_main(void) {
   static Tokenizer tok;
   if (!tok.load(kTokenizerData, kTokenizerDataSize)) { printf("tok fail\n"); return; }
   int32_t toks[64];
-  int nt = tok.encode("I finished the work! Go ahead!", toks, 64);
+  static const char* kText = "Lunch is on me today!";
+  int nt = tok.encode(kText, toks, 64);
   printf("tokens(%d):", nt); for (int i=0;i<nt;i++) printf(" %d", (int)toks[i]); printf("\n");
   FlowModel* fm = (FlowModel*)PHONON_MALLOC(sizeof(FlowModel));
   MimiModel* mm = (MimiModel*)PHONON_MALLOC(sizeof(MimiModel));
@@ -56,7 +57,14 @@ extern "C" void app_main(void) {
          (long long)((esp_timer_get_time()-t0)/1000), t_out[0], t_out[1], t_out[2], t_out[3]);
   uint64_t rng = 12345;
   int frame_budget = (int)ceilf(((float)nt / 3.f + 2.f) * 12.5f);
-  int frames_after_eos = 1; // 6 words
+  int words = 0; bool inw = false;
+  for (const char* p = kText; *p; p++) {
+    char c = *p;
+    bool wc = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '\'';
+    if (wc) { if (!inw) { words++; inw = true; } } else inw = false;
+  }
+  int frames_after_eos = (words <= 4) ? 3 : 1;
+  printf("text=\"%s\" words=%d frames_after_eos=%d\n", kText, words, frames_after_eos);
   int countdown = -1;
   static int16_t* pcm_store = (int16_t*)heap_caps_malloc(256 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!pcm_store) { printf("pcm_store alloc fail\n"); return; }
