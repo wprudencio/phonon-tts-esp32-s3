@@ -755,6 +755,74 @@ static void linear_bf16_batch(float* y, const uint8_t* w, const uint8_t* bias,
 // small enough to hit cache on the second pass. Accumulation order is unchanged.
 struct Lin16TmCtx { float* y; const uint8_t* w; const uint8_t* bias; const float* x; int in, out; };
 
+#ifdef ESP_PLATFORM
+// Hand-scheduled 8-token BF16 matvec row slice: 8 accumulators in f8-f15,
+// weight in f0, x values loaded 4 at a time into f1-f4 to hide lsi latency.
+// Accumulation order is identical to the C version (i ascending, bias=0).
+static inline void lin16_half_asm(float* y, const uint8_t* row, const float* x,
+                                  int in, int out, int t0) {
+  const uint8_t* rp = row;
+  const float* xp = x + t0;
+  float* yp = y + t0 * out;
+  int cnt = in;
+  int ystride = out * 4;
+  __asm__ __volatile__(
+    "movi a8, 0\n"
+    "wfr f8, a8\n"
+    "mov.s f9, f8\n"
+    "mov.s f10, f8\n"
+    "mov.s f11, f8\n"
+    "mov.s f12, f8\n"
+    "mov.s f13, f8\n"
+    "mov.s f14, f8\n"
+    "mov.s f15, f8\n"
+    "1:\n"
+    "l16ui a8, %0, 0\n"
+    "lsi f1, %1, 0\n"
+    "lsi f2, %1, 4\n"
+    "lsi f3, %1, 8\n"
+    "lsi f4, %1, 12\n"
+    "slli a8, a8, 16\n"
+    "wfr f0, a8\n"
+    "lsi f5, %1, 16\n"
+    "lsi f6, %1, 20\n"
+    "lsi f7, %1, 24\n"
+    "madd.s f8, f1, f0\n"
+    "madd.s f9, f2, f0\n"
+    "lsi f1, %1, 28\n"
+    "madd.s f10, f3, f0\n"
+    "madd.s f11, f4, f0\n"
+    "madd.s f12, f5, f0\n"
+    "madd.s f13, f6, f0\n"
+    "madd.s f14, f7, f0\n"
+    "madd.s f15, f1, f0\n"
+    "addi %0, %0, 2\n"
+    "addi %1, %1, 64\n"
+    "addi %3, %3, -1\n"
+    "bnez %3, 1b\n"
+    "ssi f8, %2, 0\n"
+    "add %2, %2, %4\n"
+    "ssi f9, %2, 0\n"
+    "add %2, %2, %4\n"
+    "ssi f10, %2, 0\n"
+    "add %2, %2, %4\n"
+    "ssi f11, %2, 0\n"
+    "add %2, %2, %4\n"
+    "ssi f12, %2, 0\n"
+    "add %2, %2, %4\n"
+    "ssi f13, %2, 0\n"
+    "add %2, %2, %4\n"
+    "ssi f14, %2, 0\n"
+    "add %2, %2, %4\n"
+    "ssi f15, %2, 0\n"
+    : "+r"(rp), "+r"(xp), "+r"(yp), "+r"(cnt), "+r"(ystride)
+    :
+    : "a8", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
+      "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "memory"
+  );
+}
+#endif
+
 static void linear_bf16_batch16_tm_range(void* p, int o_begin, int o_end) {
   Lin16TmCtx* c = (Lin16TmCtx*)p;
   float* y = c->y;
@@ -764,19 +832,22 @@ static void linear_bf16_batch16_tm_range(void* p, int o_begin, int o_end) {
   int in = c->in, out = c->out;
   for (int o = o_begin; o < o_end; o++) {
     const uint8_t* row = w + (size_t)o * in * 2;
+#ifdef ESP_PLATFORM
+    if (!bias) {
+      lin16_half_asm(y + o, row, x, in, out, 0);
+      lin16_half_asm(y + o, row, x, in, out, 8);
+      continue;
+    }
+#endif
     float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
     for (int half = 0; half < 2; half++) {
       int t0 = half * 8;
       float a0=bv,a1=bv,a2=bv,a3=bv,a4=bv,a5=bv,a6=bv,a7=bv;
-      for (int i0 = 0; i0 < in; i0 += 16) {
-        if (half == 0 && i0 + 32 < in) mem_prefetch(row + 2 * (i0 + 32));
-        int iend = i0 + 16; if (iend > in) iend = in;
-        for (int i = i0; i < iend; i++) {
-          float wv = bf16_at(row + 2 * i);
-          const float* xi = x + i * 16 + t0;
-          a0 += wv * xi[0]; a1 += wv * xi[1]; a2 += wv * xi[2]; a3 += wv * xi[3];
-          a4 += wv * xi[4]; a5 += wv * xi[5]; a6 += wv * xi[6]; a7 += wv * xi[7];
-        }
+      for (int i = 0; i < in; i++) {
+        float wv = bf16_at(row + 2 * i);
+        const float* xi = x + i * 16 + t0;
+        a0 += wv * xi[0]; a1 += wv * xi[1]; a2 += wv * xi[2]; a3 += wv * xi[3];
+        a4 += wv * xi[4]; a5 += wv * xi[5]; a6 += wv * xi[6]; a7 += wv * xi[7];
       }
       y[(t0 + 0) * out + o] = a0;
       y[(t0 + 1) * out + o] = a1;
