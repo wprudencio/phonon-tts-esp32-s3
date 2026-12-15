@@ -13,6 +13,8 @@
 
 #ifdef ESP_PLATFORM
 #include <esp_heap_caps.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #define PHONON_MALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
 #define PHONON_MALLOC_INTERNAL(n) heap_caps_malloc((n), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define PHONON_FREE(p) heap_caps_free(p)
@@ -42,6 +44,70 @@ extern void phonon_trace(const char* fmt, ...);
 #define PTR(...) phonon_trace(__VA_ARGS__)
 #else
 #define PTR(...) ((void)0)
+#endif
+
+// ---------------------------------------------------------------------------
+// Two-core parallel helper: a persistent worker task pinned to the other core
+// runs the second half of a [begin,end) range while the caller runs the first.
+// ---------------------------------------------------------------------------
+typedef void (*ParRangeFn)(void* ctx, int begin, int end);
+
+#ifdef ESP_PLATFORM
+static volatile uint32_t g_par_seq = 0;
+static volatile uint32_t g_par_done = 0;
+static ParRangeFn g_par_fn = nullptr;
+static void* g_par_ctx = nullptr;
+static int g_par_b0 = 0, g_par_b1 = 0;
+static bool g_par_started = false;
+static bool g_par_ok = false;
+
+static void phonon_par_worker(void*) {
+  uint32_t seen = 0;
+  for (;;) {
+    uint32_t s = g_par_seq;
+    if (s != seen) {
+      seen = s;
+      __sync_synchronize();
+      ParRangeFn fn = g_par_fn;
+      void* ctx = g_par_ctx;
+      int b0 = g_par_b0, b1 = g_par_b1;
+      __sync_synchronize();
+      fn(ctx, b0, b1);
+      __sync_synchronize();
+      g_par_done = s;
+    } else {
+      __asm__ __volatile__("nop");
+    }
+  }
+}
+
+static void parallel_start() {
+  if (g_par_started) return;
+  g_par_started = true;
+  int other = 1 - (int)xPortGetCoreID();
+  BaseType_t ok = xTaskCreatePinnedToCore(phonon_par_worker, "phonon_par", 8192,
+                                          nullptr, 1, nullptr, other);
+  g_par_ok = (ok == pdPASS);
+  if (!g_par_ok) printf("[phonon] worker task create failed, single-core fallback\n");
+}
+
+static inline void run_parallel_range(int begin, int end, ParRangeFn fn, void* ctx) {
+  if (!g_par_ok || end - begin < 2) { fn(ctx, begin, end); return; }
+  int mid = begin + (end - begin) / 2;
+  g_par_fn = fn; g_par_ctx = ctx;
+  g_par_b0 = mid; g_par_b1 = end;
+  __sync_synchronize();
+  uint32_t s = g_par_seq + 1;
+  g_par_seq = s;
+  fn(ctx, begin, mid);
+  while (g_par_done != s) { __asm__ __volatile__("nop"); }
+  __sync_synchronize();
+}
+#else
+static inline void parallel_start() {}
+static inline void run_parallel_range(int begin, int end, ParRangeFn fn, void* ctx) {
+  fn(ctx, begin, end);
+}
 #endif
 
 // ---------------------------------------------------------------------------
@@ -380,11 +446,17 @@ static void linear_q8_scalar_row(float* y, const uint8_t* row, const float* x, i
   *y = acc;
 }
 
-static void linear_q8(float* y, const uint8_t* w, const float* x, int in, int out) {
-  int nb = in / 32;
-  int o = 0;
+struct LinQ8Ctx { float* y; const uint8_t* w; const float* x; int in, out; };
+
+static void linear_q8_range(void* p, int o_begin, int o_end) {
+  LinQ8Ctx* c = (LinQ8Ctx*)p;
+  float* y = c->y;
+  const uint8_t* w = c->w;
+  const float* x = c->x;
+  int nb = c->in / 32;
+  int o = o_begin;
   // 4 output rows in parallel: 4 dot chains + 4 accumulator chains hide FPU latency.
-  for (; o + 4 <= out; o += 4) {
+  for (; o + 4 <= o_end; o += 4) {
     const uint8_t* r0 = w + (size_t)(o + 0) * nb * 34;
     const uint8_t* r1 = w + (size_t)(o + 1) * nb * 34;
     const uint8_t* r2 = w + (size_t)(o + 2) * nb * 34;
@@ -419,18 +491,27 @@ static void linear_q8(float* y, const uint8_t* w, const float* x, int in, int ou
     }
     y[o + 0] = acc0; y[o + 1] = acc1; y[o + 2] = acc2; y[o + 3] = acc3;
   }
-  for (; o < out; o++) {
+  for (; o < o_end; o++) {
     const uint8_t* row = w + (size_t)o * nb * 34;
     linear_q8_scalar_row(y + o, row, x, nb);
   }
 }
 
-// Batched q8 linear: x [T][in] -> y [T][out]. Weight rows are streamed once
-// (subsequent token tiles hit them in L1). Same per-element accumulation order.
-static void linear_q8_batch(float* y, const uint8_t* w, const float* x, int in, int out, int T) {
-  if (T <= 1) { linear_q8(y, w, x, in, out); return; }
+static void linear_q8(float* y, const uint8_t* w, const float* x, int in, int out) {
+  LinQ8Ctx c{y, w, x, in, out};
+  run_parallel_range(0, out, linear_q8_range, &c);
+}
+
+struct LinQ8BatchCtx { float* y; const uint8_t* w; const float* x; int in, out, T; };
+
+static void linear_q8_batch_range(void* p, int o_begin, int o_end) {
+  LinQ8BatchCtx* c = (LinQ8BatchCtx*)p;
+  float* y = c->y;
+  const uint8_t* w = c->w;
+  const float* x = c->x;
+  int in = c->in, out = c->out, T = c->T;
   int nb = in / 32;
-  for (int o = 0; o < out; o++) {
+  for (int o = o_begin; o < o_end; o++) {
     const uint8_t* row = w + (size_t)o * nb * 34;
     int t0 = 0;
     for (; t0 + 4 <= T; t0 += 4) {
@@ -474,6 +555,14 @@ static void linear_q8_batch(float* y, const uint8_t* w, const float* x, int in, 
   }
 }
 
+// Batched q8 linear: x [T][in] -> y [T][out]. Weight rows are streamed once
+// (subsequent token tiles hit them in L1). Same per-element accumulation order.
+static void linear_q8_batch(float* y, const uint8_t* w, const float* x, int in, int out, int T) {
+  if (T <= 1) { linear_q8(y, w, x, in, out); return; }
+  LinQ8BatchCtx c{y, w, x, in, out, T};
+  run_parallel_range(0, out, linear_q8_batch_range, &c);
+}
+
 // Batched BF16 linear: x [T][in] -> y [T][out]. Reads each weight once for all T tokens
 // (critical on ESP32 where weights stream from flash).
 static void linear_bf16_batch(float* y, const uint8_t* w, const uint8_t* bias,
@@ -495,9 +584,16 @@ static void linear_bf16_batch(float* y, const uint8_t* w, const uint8_t* bias,
 // Two 8-accumulator passes per output row keep all accumulators in FP registers
 // (the old 16-accumulator version spilled them to the stack); the weight row is
 // small enough to hit cache on the second pass. Accumulation order is unchanged.
-static void linear_bf16_batch16_tm(float* y, const uint8_t* w, const uint8_t* bias,
-                                   const float* x, int in, int out) {
-  for (int o = 0; o < out; o++) {
+struct Lin16TmCtx { float* y; const uint8_t* w; const uint8_t* bias; const float* x; int in, out; };
+
+static void linear_bf16_batch16_tm_range(void* p, int o_begin, int o_end) {
+  Lin16TmCtx* c = (Lin16TmCtx*)p;
+  float* y = c->y;
+  const uint8_t* w = c->w;
+  const uint8_t* bias = c->bias;
+  const float* x = c->x;
+  int in = c->in, out = c->out;
+  for (int o = o_begin; o < o_end; o++) {
     const uint8_t* row = w + (size_t)o * in * 2;
     float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
     for (int half = 0; half < 2; half++) {
@@ -519,6 +615,12 @@ static void linear_bf16_batch16_tm(float* y, const uint8_t* w, const uint8_t* bi
       y[(t0 + 7) * out + o] = a7;
     }
   }
+}
+
+static void linear_bf16_batch16_tm(float* y, const uint8_t* w, const uint8_t* bias,
+                                   const float* x, int in, int out) {
+  Lin16TmCtx c{y, w, bias, x, in, out};
+  run_parallel_range(0, out, linear_bf16_batch16_tm_range, &c);
 }
 
 // Specialized batch-16 BF16 linear, row-major input: x [16][in] -> y [16][out].
@@ -865,6 +967,7 @@ struct FlowModel {
   bool init(Gguf* gguf, int voice_id) {
     g = gguf;
     if (!resolve()) return false;
+    parallel_start();
     // allocate KV
     kv = (uint16_t*)PHONON_MALLOC((size_t)NL * 2 * MAX_SEQ * D * sizeof(uint16_t));
     if (!kv) return false;
@@ -1249,6 +1352,7 @@ struct MimiModel {
   bool init(Gguf* gguf) {
     g = gguf;
     if (!resolve()) return false;
+    parallel_start();
     kv = (uint16_t*)PHONON_MALLOC((size_t)MIMI_NL * 2 * MIMI_CAP * MIMI_D * sizeof(uint16_t));
     if (!kv) return false;
     prev_init = alloc_f(128 * 2);
@@ -1577,6 +1681,110 @@ struct MimiModel {
     }
   }
 
+  struct AttnKvCtx {
+    const uint16_t* src; // head slice of kc or vc: [slot][MIMI_D] with channel offset applied
+    float* dst;
+    int kmin;
+    bool transpose; // true: K [dim][key], false: V [key][dim]
+  };
+  static void attn_kv_range(void* p, int k0, int k1) {
+    AttnKvCtx* c = (AttnKvCtx*)p;
+    for (int k = k0; k < k1; k++) {
+      int kpos = c->kmin + k;
+      int slot = kpos % MIMI_CAP;
+      const uint16_t* src = c->src + (size_t)slot * MIMI_D;
+      if (c->transpose) {
+        for (int i = 0; i < MIMI_HD; i++)
+          c->dst[i * KT_STRIDE + k] = f16_to_f32(src[i]);
+      } else {
+        float* vr = c->dst + k * MIMI_HD;
+        for (int i = 0; i < MIMI_HD; i++) vr[i] = f16_to_f32(src[i]);
+      }
+    }
+  }
+  struct AttnScoreCtx {
+    const float* kvf;
+    const float* qkv;
+    float* S;
+    int base, kmin, qoff;
+    float inv_sqrt_d;
+  };
+  static void attn_score_range(void* p, int t0, int t1) {
+    AttnScoreCtx* c = (AttnScoreCtx*)p;
+    for (int t = t0; t < t1; t++) {
+      int qpos = c->base + t;
+      int kstart = qpos - (MIMI_CTX - 1);
+      if (kstart < 0) kstart = 0;
+      int nk = qpos - kstart + 1;
+      const float* q = c->qkv + t * (3 * MIMI_D) + c->qoff;
+      int koff = kstart - c->kmin;
+      float* srow = c->S + t * 256;
+      int j = 0;
+      for (; j + 8 <= nk; j += 8) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+        const float* kp = c->kvf + koff + j;
+        for (int i = 0; i < MIMI_HD; i++) {
+          float qv = q[i];
+          const float* kr = kp + i * KT_STRIDE;
+          a0 += qv * kr[0]; a1 += qv * kr[1]; a2 += qv * kr[2]; a3 += qv * kr[3];
+          a4 += qv * kr[4]; a5 += qv * kr[5]; a6 += qv * kr[6]; a7 += qv * kr[7];
+        }
+        float inv = c->inv_sqrt_d;
+        srow[j+0] = a0 * inv; srow[j+1] = a1 * inv;
+        srow[j+2] = a2 * inv; srow[j+3] = a3 * inv;
+        srow[j+4] = a4 * inv; srow[j+5] = a5 * inv;
+        srow[j+6] = a6 * inv; srow[j+7] = a7 * inv;
+      }
+      for (; j < nk; j++) {
+        float s = 0.f;
+        const float* kr = c->kvf + koff + j;
+        for (int i = 0; i < MIMI_HD; i++) s += q[i] * kr[i * KT_STRIDE];
+        srow[j] = s * c->inv_sqrt_d;
+      }
+      softmax_inplace(srow, nk);
+    }
+  }
+  struct AttnVCtx {
+    const float* kvf;
+    const float* S;
+    float* att_t;
+    int base, kmin, head;
+  };
+  static void attn_v_range(void* p, int tile0, int tile1) {
+    AttnVCtx* c = (AttnVCtx*)p;
+    const int T = 16;
+    for (int tile = tile0; tile < tile1; tile++) {
+      int i0 = tile * 8;
+      for (int t = 0; t < T; t++) {
+        int qpos = c->base + t;
+        int kstart = qpos - (MIMI_CTX - 1);
+        if (kstart < 0) kstart = 0;
+        int nk = qpos - kstart + 1;
+        int koff = kstart - c->kmin;
+        const float* srow = c->S + t * 256;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+        const float* vp = c->kvf + koff * MIMI_HD + i0;
+        for (int j = 0; j < nk; j++) {
+          float w = srow[j];
+          a0 += w * vp[0]; a1 += w * vp[1]; a2 += w * vp[2]; a3 += w * vp[3];
+          a4 += w * vp[4]; a5 += w * vp[5]; a6 += w * vp[6]; a7 += w * vp[7];
+          vp += MIMI_HD;
+        }
+        int rowbase = c->head * MIMI_HD + i0;
+        c->att_t[(rowbase + 0) * T + t] = a0;
+        c->att_t[(rowbase + 1) * T + t] = a1;
+        c->att_t[(rowbase + 2) * T + t] = a2;
+        c->att_t[(rowbase + 3) * T + t] = a3;
+        c->att_t[(rowbase + 4) * T + t] = a4;
+        c->att_t[(rowbase + 5) * T + t] = a5;
+        c->att_t[(rowbase + 6) * T + t] = a6;
+        c->att_t[(rowbase + 7) * T + t] = a7;
+      }
+    }
+  }
+
   void transformer_forward(float* x) { // x [16][MIMI_D], in/out
     const int T = 16;
     const int base = abs_off;
@@ -1624,83 +1832,17 @@ struct MimiModel {
       int kmax = base + T - 1;
       int ulen = kmax - kmin + 1; // <= MIMI_CTX + T - 1 = 265
       for (int h = 0; h < MIMI_HEADS; h++) {
-        // Pass 1: load keys into kvf as K^T [dim][key]
-        for (int k = 0; k < ulen; k++) {
-          int kpos = kmin + k;
-          int slot = kpos % MIMI_CAP;
-          const uint16_t* kd = kc + (size_t)slot * MIMI_D + h * MIMI_HD;
-          for (int i = 0; i < MIMI_HD; i++)
-            kvf[i * KT_STRIDE + k] = f16_to_f32(kd[i]);
-        }
         float* S = tr_ff; // [16][256] scratch, free until the FFN
-        for (int t = 0; t < T; t++) {
-          int qpos = base + t;
-          int kstart = qpos - (MIMI_CTX - 1);
-          if (kstart < 0) kstart = 0;
-          int nk = qpos - kstart + 1;
-          const float* q = tr_qkv + t * (3 * MIMI_D) + h * MIMI_HD;
-          int koff = kstart - kmin;
-          float* srow = S + t * 256;
-          int j = 0;
-          for (; j + 8 <= nk; j += 8) {
-            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
-            const float* kp = kvf + koff + j;
-            for (int i = 0; i < MIMI_HD; i++) {
-              float qv = q[i];
-              const float* kr = kp + i * KT_STRIDE;
-              a0 += qv * kr[0]; a1 += qv * kr[1]; a2 += qv * kr[2]; a3 += qv * kr[3];
-              a4 += qv * kr[4]; a5 += qv * kr[5]; a6 += qv * kr[6]; a7 += qv * kr[7];
-            }
-            srow[j+0] = a0 * inv_sqrt_d; srow[j+1] = a1 * inv_sqrt_d;
-            srow[j+2] = a2 * inv_sqrt_d; srow[j+3] = a3 * inv_sqrt_d;
-            srow[j+4] = a4 * inv_sqrt_d; srow[j+5] = a5 * inv_sqrt_d;
-            srow[j+6] = a6 * inv_sqrt_d; srow[j+7] = a7 * inv_sqrt_d;
-          }
-          for (; j < nk; j++) {
-            float s = 0.f;
-            const float* kr = kvf + koff + j;
-            for (int i = 0; i < MIMI_HD; i++) s += q[i] * kr[i * KT_STRIDE];
-            srow[j] = s * inv_sqrt_d;
-          }
-          softmax_inplace(srow, nk);
-        }
+        // Pass 1: load keys into kvf as K^T [dim][key]
+        AttnKvCtx kctx{kc + h * MIMI_HD, kvf, kmin, true};
+        run_parallel_range(0, ulen, attn_kv_range, &kctx);
+        AttnScoreCtx sctx{kvf, tr_qkv, S, base, kmin, h * MIMI_HD, inv_sqrt_d};
+        run_parallel_range(0, T, attn_score_range, &sctx);
         // Pass 2: overwrite kvf with values [key][dim]
-        for (int k = 0; k < ulen; k++) {
-          int kpos = kmin + k;
-          int slot = kpos % MIMI_CAP;
-          const uint16_t* vd = vc + (size_t)slot * MIMI_D + h * MIMI_HD;
-          float* vr = kvf + k * MIMI_HD;
-          for (int i = 0; i < MIMI_HD; i++) vr[i] = f16_to_f32(vd[i]);
-        }
-        float* att_t = tr_norm_t; // [128][16] time-major attention output
-        for (int t = 0; t < T; t++) {
-          int qpos = base + t;
-          int kstart = qpos - (MIMI_CTX - 1);
-          if (kstart < 0) kstart = 0;
-          int nk = qpos - kstart + 1;
-          int koff = kstart - kmin;
-          const float* srow = S + t * 256;
-          for (int i0 = 0; i0 < MIMI_HD; i0 += 8) {
-            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
-            const float* vp = kvf + koff * MIMI_HD + i0;
-            for (int j = 0; j < nk; j++) {
-              float w = srow[j];
-              a0 += w * vp[0]; a1 += w * vp[1]; a2 += w * vp[2]; a3 += w * vp[3];
-              a4 += w * vp[4]; a5 += w * vp[5]; a6 += w * vp[6]; a7 += w * vp[7];
-              vp += MIMI_HD;
-            }
-            att_t[(h * MIMI_HD + i0 + 0) * T + t] = a0;
-            att_t[(h * MIMI_HD + i0 + 1) * T + t] = a1;
-            att_t[(h * MIMI_HD + i0 + 2) * T + t] = a2;
-            att_t[(h * MIMI_HD + i0 + 3) * T + t] = a3;
-            att_t[(h * MIMI_HD + i0 + 4) * T + t] = a4;
-            att_t[(h * MIMI_HD + i0 + 5) * T + t] = a5;
-            att_t[(h * MIMI_HD + i0 + 6) * T + t] = a6;
-            att_t[(h * MIMI_HD + i0 + 7) * T + t] = a7;
-          }
-        }
+        AttnKvCtx vkctx{vc + h * MIMI_HD, kvf, kmin, false};
+        run_parallel_range(0, ulen, attn_kv_range, &vkctx);
+        AttnVCtx vctx{kvf, S, tr_norm_t, base, kmin, h};
+        run_parallel_range(0, MIMI_HD / 8, attn_v_range, &vctx);
       }
       // attention output projection (input time-major [128][16] in tr_norm_t, output in tr_ff)
       linear_bf16_batch16_tm(tr_ff, ly.outp, nullptr, tr_norm_t, MIMI_D, MIMI_D);
