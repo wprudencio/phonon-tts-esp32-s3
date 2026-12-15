@@ -117,8 +117,17 @@ static inline float bf16_val(uint16_t u) {
   float f; memcpy(&f, &v, 4); return f;
 }
 static inline float bf16_at(const uint8_t* p) {
+#ifdef ESP_PLATFORM
+  // Move the bf16 bits directly into an FP register (wfr) instead of bouncing
+  // through the stack. Exact same value as bf16_val().
+  uint32_t v = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 24);
+  float f;
+  __asm__ __volatile__("wfr %0, %1" : "=f"(f) : "r"(v));
+  return f;
+#else
   uint16_t u = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
   return bf16_val(u);
+#endif
 }
 static inline void bf16_to_vec(float* dst, const uint8_t* src, int n) {
   for (int i = 0; i < n; i++) dst[i] = bf16_at(src + 2 * i);
@@ -243,7 +252,32 @@ static const Tensor* gguf_t(const Gguf& g, const char* name) {
 // ---------------------------------------------------------------------------
 static void linear_bf16(float* y, const uint8_t* w, const uint8_t* bias,
                         const float* x, int in, int out) {
-  for (int o = 0; o < out; o++) {
+  // Four output rows at a time so four independent FMA chains hide the
+  // ~10 cycle madd.s latency of the ESP32-S3 FPU. Summation order per output
+  // is unchanged (i ascending, bias added last), so results are bit-identical.
+  int o = 0;
+  for (; o + 4 <= out; o += 4) {
+    const uint8_t* r0 = w + (size_t)(o + 0) * in * 2;
+    const uint8_t* r1 = w + (size_t)(o + 1) * in * 2;
+    const uint8_t* r2 = w + (size_t)(o + 2) * in * 2;
+    const uint8_t* r3 = w + (size_t)(o + 3) * in * 2;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    for (int i = 0; i < in; i++) {
+      float xv = x[i];
+      a0 += bf16_at(r0 + 2 * i) * xv;
+      a1 += bf16_at(r1 + 2 * i) * xv;
+      a2 += bf16_at(r2 + 2 * i) * xv;
+      a3 += bf16_at(r3 + 2 * i) * xv;
+    }
+    if (bias) {
+      a0 += bf16_at(bias + 2 * (o + 0));
+      a1 += bf16_at(bias + 2 * (o + 1));
+      a2 += bf16_at(bias + 2 * (o + 2));
+      a3 += bf16_at(bias + 2 * (o + 3));
+    }
+    y[o + 0] = a0; y[o + 1] = a1; y[o + 2] = a2; y[o + 3] = a3;
+  }
+  for (; o < out; o++) {
     const uint8_t* row = w + (size_t)o * in * 2;
     float acc = 0.f;
     for (int i = 0; i < in; i++) acc += bf16_at(row + 2 * i) * x[i];
@@ -253,24 +287,113 @@ static void linear_bf16(float* y, const uint8_t* w, const uint8_t* bias,
 }
 
 // q8_0: blocks of 34 bytes (f16 scale + 32 int8), row length in must be multiple of 32.
+static void linear_q8_scalar_row(float* y, const uint8_t* row, const float* x, int nb) {
+  float acc = 0.f;
+  for (int b = 0; b < nb; b++) {
+    const uint8_t* blk = row + b * 34;
+    float d = f16_to_f32(rd16(blk));
+    const int8_t* q = (const int8_t*)(blk + 2);
+    const float* xb = x + b * 32;
+    float dot = 0.f;
+    for (int j = 0; j < 32; j++) dot += (float)q[j] * xb[j];
+    acc += d * dot;
+  }
+  *y = acc;
+}
+
 static void linear_q8(float* y, const uint8_t* w, const float* x, int in, int out) {
   int nb = in / 32;
-  for (int o = 0; o < out; o++) {
-    const uint8_t* row = w + (size_t)o * nb * 34;
-    float acc = 0.f;
+  int o = 0;
+  // 4 output rows in parallel: 4 dot chains + 4 accumulator chains hide FPU latency.
+  for (; o + 4 <= out; o += 4) {
+    const uint8_t* r0 = w + (size_t)(o + 0) * nb * 34;
+    const uint8_t* r1 = w + (size_t)(o + 1) * nb * 34;
+    const uint8_t* r2 = w + (size_t)(o + 2) * nb * 34;
+    const uint8_t* r3 = w + (size_t)(o + 3) * nb * 34;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
     for (int b = 0; b < nb; b++) {
-      const uint8_t* blk = row + b * 34;
-      float d = f16_to_f32(rd16(blk));
-      const int8_t* q = (const int8_t*)(blk + 2);
+      const uint8_t* b0 = r0 + b * 34;
+      const uint8_t* b1 = r1 + b * 34;
+      const uint8_t* b2 = r2 + b * 34;
+      const uint8_t* b3 = r3 + b * 34;
+      float d0 = f16_to_f32(rd16(b0));
+      float d1 = f16_to_f32(rd16(b1));
+      float d2 = f16_to_f32(rd16(b2));
+      float d3 = f16_to_f32(rd16(b3));
+      const int8_t* q0 = (const int8_t*)(b0 + 2);
+      const int8_t* q1 = (const int8_t*)(b1 + 2);
+      const int8_t* q2 = (const int8_t*)(b2 + 2);
+      const int8_t* q3 = (const int8_t*)(b3 + 2);
       const float* xb = x + b * 32;
-      float dot = 0.f;
-      for (int j = 0; j < 32; j++) dot += (float)q[j] * xb[j];
-      acc += d * dot;
+      float dot0 = 0.f, dot1 = 0.f, dot2 = 0.f, dot3 = 0.f;
+      for (int j = 0; j < 32; j++) {
+        float xv = xb[j];
+        dot0 += (float)q0[j] * xv;
+        dot1 += (float)q1[j] * xv;
+        dot2 += (float)q2[j] * xv;
+        dot3 += (float)q3[j] * xv;
+      }
+      acc0 += d0 * dot0;
+      acc1 += d1 * dot1;
+      acc2 += d2 * dot2;
+      acc3 += d3 * dot3;
     }
-    y[o] = acc;
+    y[o + 0] = acc0; y[o + 1] = acc1; y[o + 2] = acc2; y[o + 3] = acc3;
+  }
+  for (; o < out; o++) {
+    const uint8_t* row = w + (size_t)o * nb * 34;
+    linear_q8_scalar_row(y + o, row, x, nb);
   }
 }
 
+// Batched q8 linear: x [T][in] -> y [T][out]. Weight rows are streamed once
+// (subsequent token tiles hit them in L1). Same per-element accumulation order.
+static void linear_q8_batch(float* y, const uint8_t* w, const float* x, int in, int out, int T) {
+  if (T <= 1) { linear_q8(y, w, x, in, out); return; }
+  int nb = in / 32;
+  for (int o = 0; o < out; o++) {
+    const uint8_t* row = w + (size_t)o * nb * 34;
+    int t0 = 0;
+    for (; t0 + 4 <= T; t0 += 4) {
+      float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+      for (int b = 0; b < nb; b++) {
+        const uint8_t* blk = row + b * 34;
+        float d = f16_to_f32(rd16(blk));
+        const int8_t* q = (const int8_t*)(blk + 2);
+        const float* x0 = x + (t0 + 0) * in + b * 32;
+        const float* x1 = x + (t0 + 1) * in + b * 32;
+        const float* x2 = x + (t0 + 2) * in + b * 32;
+        const float* x3 = x + (t0 + 3) * in + b * 32;
+        float dot0 = 0.f, dot1 = 0.f, dot2 = 0.f, dot3 = 0.f;
+        for (int j = 0; j < 32; j++) {
+          float qv = (float)q[j];
+          dot0 += qv * x0[j];
+          dot1 += qv * x1[j];
+          dot2 += qv * x2[j];
+          dot3 += qv * x3[j];
+        }
+        acc0 += d * dot0; acc1 += d * dot1; acc2 += d * dot2; acc3 += d * dot3;
+      }
+      y[(t0 + 0) * out + o] = acc0;
+      y[(t0 + 1) * out + o] = acc1;
+      y[(t0 + 2) * out + o] = acc2;
+      y[(t0 + 3) * out + o] = acc3;
+    }
+    for (; t0 < T; t0++) {
+      float acc = 0.f;
+      for (int b = 0; b < nb; b++) {
+        const uint8_t* blk = row + b * 34;
+        float d = f16_to_f32(rd16(blk));
+        const int8_t* q = (const int8_t*)(blk + 2);
+        const float* xb = x + t0 * in + b * 32;
+        float dot = 0.f;
+        for (int j = 0; j < 32; j++) dot += (float)q[j] * xb[j];
+        acc += d * dot;
+      }
+      y[t0 * out + o] = acc;
+    }
+  }
+}
 
 // Batched BF16 linear: x [T][in] -> y [T][out]. Reads each weight once for all T tokens
 // (critical on ESP32 where weights stream from flash).
@@ -289,27 +412,60 @@ static void linear_bf16_batch(float* y, const uint8_t* w, const uint8_t* bias,
   }
 }
 
-// Specialized batch-16 BF16 linear: x [16][in] -> y [16][out], weights read once, accumulators
-// explicit so the compiler keeps them in FPU registers instead of spilling an indexed array.
+// Specialized batch-16 BF16 linear, time-major input: x [in][16] -> y [16][out].
+// Two 8-accumulator passes per output row keep all accumulators in FP registers
+// (the old 16-accumulator version spilled them to the stack); the weight row is
+// small enough to hit cache on the second pass. Accumulation order is unchanged.
+static void linear_bf16_batch16_tm(float* y, const uint8_t* w, const uint8_t* bias,
+                                   const float* x, int in, int out) {
+  for (int o = 0; o < out; o++) {
+    const uint8_t* row = w + (size_t)o * in * 2;
+    float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+    for (int half = 0; half < 2; half++) {
+      int t0 = half * 8;
+      float a0=bv,a1=bv,a2=bv,a3=bv,a4=bv,a5=bv,a6=bv,a7=bv;
+      for (int i = 0; i < in; i++) {
+        float wv = bf16_at(row + 2 * i);
+        const float* xi = x + i * 16 + t0;
+        a0 += wv * xi[0]; a1 += wv * xi[1]; a2 += wv * xi[2]; a3 += wv * xi[3];
+        a4 += wv * xi[4]; a5 += wv * xi[5]; a6 += wv * xi[6]; a7 += wv * xi[7];
+      }
+      y[(t0 + 0) * out + o] = a0;
+      y[(t0 + 1) * out + o] = a1;
+      y[(t0 + 2) * out + o] = a2;
+      y[(t0 + 3) * out + o] = a3;
+      y[(t0 + 4) * out + o] = a4;
+      y[(t0 + 5) * out + o] = a5;
+      y[(t0 + 6) * out + o] = a6;
+      y[(t0 + 7) * out + o] = a7;
+    }
+  }
+}
+
+// Specialized batch-16 BF16 linear, row-major input: x [16][in] -> y [16][out].
 static void linear_bf16_batch16(float* y, const uint8_t* w, const uint8_t* bias,
                                 const float* x, int in, int out) {
   for (int o = 0; o < out; o++) {
     const uint8_t* row = w + (size_t)o * in * 2;
     float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
-    float a0=bv,a1=bv,a2=bv,a3=bv,a4=bv,a5=bv,a6=bv,a7=bv;
-    float a8=bv,a9=bv,a10=bv,a11=bv,a12=bv,a13=bv,a14=bv,a15=bv;
-    for (int i = 0; i < in; i++) {
-      float wv = bf16_at(row + 2 * i);
-      const float* xi = x + i;
-      a0  += wv * xi[0*in];  a1  += wv * xi[1*in];  a2  += wv * xi[2*in];  a3  += wv * xi[3*in];
-      a4  += wv * xi[4*in];  a5  += wv * xi[5*in];  a6  += wv * xi[6*in];  a7  += wv * xi[7*in];
-      a8  += wv * xi[8*in];  a9  += wv * xi[9*in];  a10 += wv * xi[10*in]; a11 += wv * xi[11*in];
-      a12 += wv * xi[12*in]; a13 += wv * xi[13*in]; a14 += wv * xi[14*in]; a15 += wv * xi[15*in];
+    for (int half = 0; half < 2; half++) {
+      int t0 = half * 8;
+      float a0=bv,a1=bv,a2=bv,a3=bv,a4=bv,a5=bv,a6=bv,a7=bv;
+      for (int i = 0; i < in; i++) {
+        float wv = bf16_at(row + 2 * i);
+        const float* xi = x + t0 * in + i;
+        a0 += wv * xi[0*in]; a1 += wv * xi[1*in]; a2 += wv * xi[2*in]; a3 += wv * xi[3*in];
+        a4 += wv * xi[4*in]; a5 += wv * xi[5*in]; a6 += wv * xi[6*in]; a7 += wv * xi[7*in];
+      }
+      y[(t0 + 0) * out + o] = a0;
+      y[(t0 + 1) * out + o] = a1;
+      y[(t0 + 2) * out + o] = a2;
+      y[(t0 + 3) * out + o] = a3;
+      y[(t0 + 4) * out + o] = a4;
+      y[(t0 + 5) * out + o] = a5;
+      y[(t0 + 6) * out + o] = a6;
+      y[(t0 + 7) * out + o] = a7;
     }
-    y[0*out+o]=a0; y[1*out+o]=a1; y[2*out+o]=a2; y[3*out+o]=a3;
-    y[4*out+o]=a4; y[5*out+o]=a5; y[6*out+o]=a6; y[7*out+o]=a7;
-    y[8*out+o]=a8; y[9*out+o]=a9; y[10*out+o]=a10; y[11*out+o]=a11;
-    y[12*out+o]=a12; y[13*out+o]=a13; y[14*out+o]=a14; y[15*out+o]=a15;
   }
 }
 
@@ -325,6 +481,22 @@ static void layernorm(float* y, const float* x, const uint8_t* w, const uint8_t*
     float g = w ? bf16_at(w + 2 * i) : 1.f;
     float bb = b ? bf16_at(b + 2 * i) : 0.f;
     y[i] = (x[i] - mean) * inv * g + bb;
+  }
+}
+
+// Same as layernorm, but writes row t of a time-major [n][T] buffer: y[i*T + t].
+static void layernorm_t(float* y, int T, int t, const float* x, const uint8_t* w, const uint8_t* b,
+                        int n, float eps) {
+  float mean = 0.f;
+  for (int i = 0; i < n; i++) mean += x[i];
+  mean /= (float)n;
+  float var = 0.f;
+  for (int i = 0; i < n; i++) { float d = x[i] - mean; var += d * d; }
+  float inv = 1.f / sqrtf(var / (float)n + eps);
+  for (int i = 0; i < n; i++) {
+    float g = w ? bf16_at(w + 2 * i) : 1.f;
+    float bb = b ? bf16_at(b + 2 * i) : 0.f;
+    y[i * T + t] = (x[i] - mean) * inv * g + bb;
   }
 }
 
@@ -750,20 +922,23 @@ struct FlowModel {
       // norm1
       for (int t = 0; t < T; t++) layernorm(norm + t * D, x + t * D, ly.norm1_w, ly.norm1_b, D, 1e-5f);
       // qkv = norm @ in_proj^T (q8)
-      for (int t = 0; t < T; t++)
-        linear_q8(qkv + t * (3 * D), ly.in_proj, norm + t * D, D, 3 * D);
+      linear_q8_batch(qkv, ly.in_proj, norm, D, 3 * D, T);
       // apply RoPE to q,k and write k,v into cache
       uint16_t* kcache = K + ((size_t)l * 2 + 0) * MAX_SEQ * D;
       uint16_t* vcache = K + ((size_t)l * 2 + 1) * MAX_SEQ * D;
       for (int t = 0; t < T; t++) {
         int p = base_pos + t;
+        float cs[HD / 2], sn[HD / 2];
+        for (int i = 0; i < HD / 2; i++) {
+          float a = (float)p * invf[i];
+          cs[i] = cosf(a); sn[i] = sinf(a);
+        }
         float* row = qkv + t * (3 * D);
         for (int h = 0; h < HEADS; h++) {
           float* q = row + h * HD;
           float* kk = row + D + h * HD;
           for (int i = 0; i < HD / 2; i++) {
-            float a = (float)p * invf[i];
-            float c = cosf(a), s = sinf(a);
+            float c = cs[i], s = sn[i];
             float q0 = q[2*i], q1 = q[2*i+1];
             q[2*i] = q0 * c - q1 * s; q[2*i+1] = q0 * s + q1 * c;
             float k0 = kk[2*i], k1 = kk[2*i+1];
@@ -799,21 +974,19 @@ struct FlowModel {
             for (int i = 0; i < HD; i++) acc[i] += w * f16_to_f32(vd[i]);
           }
         }
-        // out_proj
-        float tmp[D];
-        linear_q8(tmp, ly.out_proj, att + t * D, D, D);
-        for (int i = 0; i < D; i++) x[t * D + i] += tmp[i];
       }
+      // out_proj, batched over T (reuse norm buffer as temporary output)
+      linear_q8_batch(norm, ly.out_proj, att, D, D, T);
+      for (int t = 0; t < T; t++)
+        for (int i = 0; i < D; i++) x[t * D + i] += norm[t * D + i];
       PTR("layer %d att last %.5f %.5f %.5f", l, x[(T-1)*D], x[(T-1)*D+1], x[(T-1)*D+2]);
       // ffn
       for (int t = 0; t < T; t++) layernorm(norm + t * D, x + t * D, ly.norm2_w, ly.norm2_b, D, 1e-5f);
-      for (int t = 0; t < T; t++) {
-        linear_q8(ffh + t * FF, ly.lin1, norm + t * D, D, FF);
-        for (int i = 0; i < FF; i++) ffh[t * FF + i] = gelu_erf(ffh[t * FF + i]);
-        float tmp[D];
-        linear_q8(tmp, ly.lin2, ffh + t * FF, FF, D);
-        for (int i = 0; i < D; i++) x[t * D + i] += tmp[i];
-      }
+      linear_q8_batch(ffh, ly.lin1, norm, D, FF, T);
+      for (int i = 0; i < T * FF; i++) ffh[i] = gelu_erf(ffh[i]);
+      linear_q8_batch(norm, ly.lin2, ffh, FF, D, T);
+      for (int t = 0; t < T; t++)
+        for (int i = 0; i < D; i++) x[t * D + i] += norm[t * D + i];
       PTR("layer %d ff last %.5f %.5f %.5f", l, x[(T-1)*D], x[(T-1)*D+1], x[(T-1)*D+2]);
     }
     memcpy(xin, x, sizeof(float) * T * D);
@@ -919,14 +1092,19 @@ struct MimiModel {
   float* prev_init; float* prev_res1a; float* prev_res2a; float* prev_res3a; float* prev_final;
   float* part_up; float* part_c1; float* part_c2; float* part_c3;
 
-  // scratch
-  float* tr_x; float* tr_norm; float* tr_qkv; float* tr_ff; float* tr_att; float* tr_scores;
+  // scratch (internal SRAM arena; transformer scratch and conv scratch share it
+  // because the two stages never run at the same time)
+  static constexpr int KT_STRIDE = 268;      // >= MIMI_CTX + 16 - 1 = 265
+  static constexpr int TR_BASE_FLOATS = 16 * MIMI_D + 384 * 16 + 16 * 3 * MIMI_D + 16 * MIMI_FF; // 20480
+  static constexpr int ARENA_FLOATS = TR_BASE_FLOATS + KT_STRIDE * MIMI_HD; // 37632
+  float* arena;
+  float* tr_x; float* tr_norm_t; float* tr_qkv; float* tr_ff;
+  float* kvf; // per-head union window: K transposed [HD][KT_STRIDE] then reused for V [len][HD]
   float* up;
   float* P; float* Q; float* R;
-  float* wb; // internal SRAM weight block buffer (16384 floats)
+  float* wb; // internal SRAM weight block buffer (24576 floats)
   float* xw; // internal SRAM conv input window
-  float* yb; // internal SRAM conv output block
-  float* wf; // internal SRAM unpacked conv1d weight row (512 floats)
+  float* wf; // internal SRAM unpacked conv weight row (512 floats)
 
   bool resolve() {
     Gguf& q = *g;
@@ -1001,29 +1179,26 @@ struct MimiModel {
     part_c1 = alloc_f(128 * 6);
     part_c2 = alloc_f(64 * 5);
     part_c3 = alloc_f(32 * 4);
-    auto ai = [&](size_t n) -> float* {
-      float* p = (float*)PHONON_MALLOC_INTERNAL(sizeof(float) * n);
-      if (p) memset(p, 0, sizeof(float) * n);
-      return p;
-    };
-    tr_x = ai(16 * MIMI_D);
-    tr_norm = ai(16 * MIMI_D);
-    tr_qkv = ai(16 * 3 * MIMI_D);
-    tr_ff = ai(16 * MIMI_FF);
-    tr_att = ai(16 * MIMI_D);
-    tr_scores = ai(MIMI_CAP);
-    wb = ai(16384);
-    xw = ai(128 * 18);
-    yb = ai(256 * 16);
-    wf = ai(512);
+    arena = (float*)PHONON_MALLOC_INTERNAL(sizeof(float) * ARENA_FLOATS);
+    if (arena) memset(arena, 0, sizeof(float) * ARENA_FLOATS);
+    // transformer scratch overlay
+    float* a = arena;
+    tr_x      = a; a += 16 * MIMI_D;            // 2048
+    tr_norm_t = a; a += 384 * 16;               // 6144 (first 2048 also used as tr_att_t)
+    tr_qkv    = a; a += 16 * 3 * MIMI_D;        // 6144
+    tr_ff     = a; a += 16 * MIMI_FF;           // 6144 (also attention score scratch)
+    kvf       = a; a += KT_STRIDE * MIMI_HD;    // 17152
+    // conv scratch overlay (same memory, used only after the transformer stage)
+    wb = arena;                                  // 24576
+    xw = arena + 24576;                          // 2304
+    wf = arena + 24576 + 2304;                   // 512
     up = alloc_f(512 * 16);
     P = alloc_f(65536);
     Q = alloc_f(32768);
     R = alloc_f(32768);
     if (!prev_init || !prev_res1a || !prev_res2a || !prev_res3a || !prev_final ||
         !part_up || !part_c1 || !part_c2 || !part_c3 ||
-        !tr_x || !tr_norm || !tr_qkv || !tr_ff || !tr_att || !tr_scores ||
-        !up || !P || !Q || !R || !wb || !xw || !yb || !wf) return false;
+        !arena || !up || !P || !Q || !R) return false;
     for (int i = 0; i < 32; i++) invf[i] = 1.f / powf(10000.f, (float)i / 32.f);
     reset();
     return true;
@@ -1034,8 +1209,8 @@ struct MimiModel {
     if (kv) { PHONON_FREE(kv); kv = nullptr; }
     fr(prev_init); fr(prev_res1a); fr(prev_res2a); fr(prev_res3a); fr(prev_final);
     fr(part_up); fr(part_c1); fr(part_c2); fr(part_c3);
-    fr(tr_x); fr(tr_norm); fr(tr_qkv); fr(tr_ff); fr(tr_att); fr(tr_scores);
-    fr(up); fr(P); fr(Q); fr(R); fr(wb); fr(xw); fr(yb); fr(wf);
+    fr(arena); arena = nullptr;
+    fr(up); fr(P); fr(Q); fr(R);
   }
 
   void reset() {
@@ -1085,17 +1260,66 @@ struct MimiModel {
           const uint8_t* wrow = W + ((size_t)o * inC + i) * K * 2;
           for (int kk = 0; kk < K; kk++) wf[i * K + kk] = bf16_at(wrow + 2 * kk);
         }
-        float* yd = yb + o * tb;
-        for (int tt = 0; tt < tb; tt++) {
-          float acc = bv + (add ? y[o * T + t0 + tt] : 0.f);
+        float* yrow = y + o * T + t0;
+        int tt = 0;
+        if (K == 1) {
+          // 4 output samples in parallel: 4 independent FMA chains, shared weights
+          for (; tt + 4 <= tb; tt += 4) {
+            float a0 = bv + (add ? yrow[tt + 0] : 0.f);
+            float a1 = bv + (add ? yrow[tt + 1] : 0.f);
+            float a2 = bv + (add ? yrow[tt + 2] : 0.f);
+            float a3 = bv + (add ? yrow[tt + 3] : 0.f);
+            for (int i = 0; i < inC; i++) {
+              float wv = wf[i];
+              const float* xr = xw + i * wlen + tt;
+              a0 += xr[0] * wv; a1 += xr[1] * wv; a2 += xr[2] * wv; a3 += xr[3] * wv;
+            }
+            yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
+          }
+        } else if (K == 3) {
+          for (; tt + 4 <= tb; tt += 4) {
+            float a0 = bv + (add ? yrow[tt + 0] : 0.f);
+            float a1 = bv + (add ? yrow[tt + 1] : 0.f);
+            float a2 = bv + (add ? yrow[tt + 2] : 0.f);
+            float a3 = bv + (add ? yrow[tt + 3] : 0.f);
+            for (int i = 0; i < inC; i++) {
+              const float* xr = xw + i * wlen + tt;
+              const float* wr = wf + i * 3;
+              float w0 = wr[0], w1 = wr[1], w2 = wr[2];
+              a0 += xr[0] * w0; a0 += xr[1] * w1; a0 += xr[2] * w2;
+              a1 += xr[1] * w0; a1 += xr[2] * w1; a1 += xr[3] * w2;
+              a2 += xr[2] * w0; a2 += xr[3] * w1; a2 += xr[4] * w2;
+              a3 += xr[3] * w0; a3 += xr[4] * w1; a3 += xr[5] * w2;
+            }
+            yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
+          }
+        } else {
+          for (; tt + 4 <= tb; tt += 4) {
+            float a0 = bv + (add ? yrow[tt + 0] : 0.f);
+            float a1 = bv + (add ? yrow[tt + 1] : 0.f);
+            float a2 = bv + (add ? yrow[tt + 2] : 0.f);
+            float a3 = bv + (add ? yrow[tt + 3] : 0.f);
+            for (int i = 0; i < inC; i++) {
+              const float* xr = xw + i * wlen + tt;
+              const float* wr = wf + i * K;
+              for (int kk = 0; kk < K; kk++) {
+                float wv = wr[kk];
+                a0 += xr[0 + kk] * wv; a1 += xr[1 + kk] * wv;
+                a2 += xr[2 + kk] * wv; a3 += xr[3 + kk] * wv;
+              }
+            }
+            yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
+          }
+        }
+        for (; tt < tb; tt++) {
+          float acc = bv + (add ? yrow[tt] : 0.f);
           for (int i = 0; i < inC; i++) {
             const float* xr = xw + i * wlen + tt;
             const float* wr = wf + i * K;
             for (int kk = 0; kk < K; kk++) acc += xr[kk] * wr[kk];
           }
-          yd[tt] = acc;
+          yrow[tt] = acc;
         }
-        for (int tt = 0; tt < tb; tt++) y[o * T + t0 + tt] = yd[tt];
       }
     }
     if (P > 0 && prev) {
@@ -1120,16 +1344,36 @@ struct MimiModel {
     const int outLen = T * stride;
     if (groups == inC) {
       // depthwise: outC == inC, out_per_group == 1
+      if (T == 1) {
+        for (int o = 0; o < outC; o++) {
+          float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+          const uint8_t* wrow = W + (size_t)o * K * 2;
+          for (int kk = 0; kk < K; kk++) wf[kk] = bf16_at(wrow + 2 * kk);
+          float xv = x[o];
+          for (int r = 0; r < outLen; r++) {
+            float acc = 0.f;
+            acc += xv * wf[r];
+            y[o * outLen + r] = acc + bv + (r < pt ? partial[o * pt + r] : 0.f);
+          }
+          for (int r = outLen; r < outLen + pt; r++) {
+            float acc = 0.f;
+            acc += xv * wf[r];
+            partial[o * pt + (r - outLen)] = acc;
+          }
+        }
+        return;
+      }
       for (int o = 0; o < outC; o++) {
         float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
         const uint8_t* wrow = W + (size_t)o * K * 2;
+        for (int kk = 0; kk < K; kk++) wf[kk] = bf16_at(wrow + 2 * kk);
         for (int r = 0; r < outLen + pt; r++) {
           int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
           int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
           float acc = 0.f;
           for (int t = tmin; t <= tmax; t++) {
             int kk = r - t * stride;
-            acc += x[o * T + t] * bf16_at(wrow + 2 * kk);
+            acc += x[o * T + t] * wf[kk];
           }
           if (r < outLen) y[o * outLen + r] = acc + bv + (r < pt ? partial[o * pt + r] : 0.f);
           else partial[o * pt + (r - outLen)] = acc;
@@ -1137,43 +1381,103 @@ struct MimiModel {
       }
       return;
     }
-    // groups == 1
-    int maxob = 16384 / (inC * K);
-    if (maxob < 1) maxob = 1;
-    if (maxob > outC) maxob = outC;
-    for (int ob = 0; ob < outC; ob += maxob) {
-      int nb = outC - ob; if (nb > maxob) nb = maxob;
-      // unpack weights: wb[(i*K+kk)*nb + j]
-      for (int j = 0; j < nb; j++) {
-        int o = ob + j;
+    // groups == 1: 8 output channels per block, explicit accumulators in registers.
+    for (int ob = 0; ob < outC; ob += 8) {
+      int nb = outC - ob; if (nb > 8) nb = 8;
+      if (nb == 8) {
+        // W layout: [i][o][kk]; for an 8-channel block the weights are contiguous.
         for (int i = 0; i < inC; i++) {
-          const uint8_t* wr = W + ((size_t)i * outC + o) * K * 2;
-          for (int kk = 0; kk < K; kk++)
-            wb[(i * K + kk) * nb + j] = bf16_at(wr + 2 * kk);
-        }
-      }
-      for (int r = 0; r < outLen + pt; r++) {
-        int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
-        int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
-        float acc[32];
-        for (int j = 0; j < nb; j++) {
-          int o = ob + j;
-          if (r < outLen) {
-            acc[j] = (bias ? bf16_at(bias + 2 * o) : 0.f) + (r < pt ? partial[o * pt + r] : 0.f);
-          } else acc[j] = 0.f;
-        }
-        for (int t = tmin; t <= tmax; t++) {
-          int kk = r - t * stride;
-          for (int i = 0; i < inC; i++) {
-            float xv = x[i * T + t];
-            const float* w = wb + (i * K + kk) * nb;
-            for (int j = 0; j < nb; j++) acc[j] += xv * w[j];
+          const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
+          for (int j = 0; j < 8; j++) {
+            const uint8_t* wj = wi + (size_t)j * K * 2;
+            for (int kk = 0; kk < K; kk++)
+              wb[(i * K + kk) * 8 + j] = bf16_at(wj + 2 * kk);
           }
         }
-        if (r < outLen) {
-          for (int j = 0; j < nb; j++) y[(ob + j) * outLen + r] = acc[j];
-        } else {
-          for (int j = 0; j < nb; j++) partial[(ob + j) * pt + (r - outLen)] = acc[j];
+        float b0 = bias ? bf16_at(bias + 2 * (ob + 0)) : 0.f;
+        float b1 = bias ? bf16_at(bias + 2 * (ob + 1)) : 0.f;
+        float b2 = bias ? bf16_at(bias + 2 * (ob + 2)) : 0.f;
+        float b3 = bias ? bf16_at(bias + 2 * (ob + 3)) : 0.f;
+        float b4 = bias ? bf16_at(bias + 2 * (ob + 4)) : 0.f;
+        float b5 = bias ? bf16_at(bias + 2 * (ob + 5)) : 0.f;
+        float b6 = bias ? bf16_at(bias + 2 * (ob + 6)) : 0.f;
+        float b7 = bias ? bf16_at(bias + 2 * (ob + 7)) : 0.f;
+        for (int r = 0; r < outLen + pt; r++) {
+          int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+          int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+          float a0, a1, a2, a3, a4, a5, a6, a7;
+          if (r < outLen) {
+            if (r < pt) {
+              a0 = b0 + partial[(ob + 0) * pt + r];
+              a1 = b1 + partial[(ob + 1) * pt + r];
+              a2 = b2 + partial[(ob + 2) * pt + r];
+              a3 = b3 + partial[(ob + 3) * pt + r];
+              a4 = b4 + partial[(ob + 4) * pt + r];
+              a5 = b5 + partial[(ob + 5) * pt + r];
+              a6 = b6 + partial[(ob + 6) * pt + r];
+              a7 = b7 + partial[(ob + 7) * pt + r];
+            } else {
+              a0 = b0 + 0.f; a1 = b1 + 0.f; a2 = b2 + 0.f; a3 = b3 + 0.f;
+              a4 = b4 + 0.f; a5 = b5 + 0.f; a6 = b6 + 0.f; a7 = b7 + 0.f;
+            }
+          } else {
+            a0 = a1 = a2 = a3 = a4 = a5 = a6 = a7 = 0.f;
+          }
+          for (int t = tmin; t <= tmax; t++) {
+            int kk = r - t * stride;
+            const float* w = wb + kk * 8;
+            const float* xp = x + t;
+            for (int i = 0; i < inC; i++) {
+              float xv = xp[i * T];
+              a0 += xv * w[0]; a1 += xv * w[1]; a2 += xv * w[2]; a3 += xv * w[3];
+              a4 += xv * w[4]; a5 += xv * w[5]; a6 += xv * w[6]; a7 += xv * w[7];
+              w += K * 8;
+            }
+          }
+          if (r < outLen) {
+            y[(ob + 0) * outLen + r] = a0; y[(ob + 1) * outLen + r] = a1;
+            y[(ob + 2) * outLen + r] = a2; y[(ob + 3) * outLen + r] = a3;
+            y[(ob + 4) * outLen + r] = a4; y[(ob + 5) * outLen + r] = a5;
+            y[(ob + 6) * outLen + r] = a6; y[(ob + 7) * outLen + r] = a7;
+          } else {
+            int pr = r - outLen;
+            partial[(ob + 0) * pt + pr] = a0; partial[(ob + 1) * pt + pr] = a1;
+            partial[(ob + 2) * pt + pr] = a2; partial[(ob + 3) * pt + pr] = a3;
+            partial[(ob + 4) * pt + pr] = a4; partial[(ob + 5) * pt + pr] = a5;
+            partial[(ob + 6) * pt + pr] = a6; partial[(ob + 7) * pt + pr] = a7;
+          }
+        }
+      } else {
+        // generic tail (< 8 channels)
+        for (int i = 0; i < inC; i++) {
+          const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
+          for (int j = 0; j < nb; j++) {
+            const uint8_t* wj = wi + (size_t)j * K * 2;
+            for (int kk = 0; kk < K; kk++)
+              wb[(i * K + kk) * nb + j] = bf16_at(wj + 2 * kk);
+          }
+        }
+        for (int r = 0; r < outLen + pt; r++) {
+          int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+          int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+          float acc[8];
+          for (int j = 0; j < nb; j++) {
+            int o = ob + j;
+            acc[j] = (r < outLen) ? ((bias ? bf16_at(bias + 2 * o) : 0.f) + (r < pt ? partial[o * pt + r] : 0.f)) : 0.f;
+          }
+          for (int t = tmin; t <= tmax; t++) {
+            int kk = r - t * stride;
+            for (int i = 0; i < inC; i++) {
+              float xv = x[i * T + t];
+              const float* w = wb + (i * K + kk) * nb;
+              for (int j = 0; j < nb; j++) acc[j] += xv * w[j];
+            }
+          }
+          if (r < outLen) {
+            for (int j = 0; j < nb; j++) y[(ob + j) * outLen + r] = acc[j];
+          } else {
+            for (int j = 0; j < nb; j++) partial[(ob + j) * pt + (r - outLen)] = acc[j];
+          }
         }
       }
     }
@@ -1201,19 +1505,25 @@ struct MimiModel {
     uint16_t* Kbase = kv;
     for (int l = 0; l < MIMI_NL; l++) {
       TLayer& ly = tl[l];
-      for (int t = 0; t < T; t++) layernorm(tr_norm + t * MIMI_D, x + t * MIMI_D, ly.n1w, ly.n1b, MIMI_D, 1e-5f);
-      linear_bf16_batch16(tr_qkv, ly.inp, nullptr, tr_norm, MIMI_D, 3 * MIMI_D);
+      // norm1 -> time-major [128][16] for the batched projection
+      for (int t = 0; t < T; t++)
+        layernorm_t(tr_norm_t, T, t, x + t * MIMI_D, ly.n1w, ly.n1b, MIMI_D, 1e-5f);
+      linear_bf16_batch16_tm(tr_qkv, ly.inp, nullptr, tr_norm_t, MIMI_D, 3 * MIMI_D);
       uint16_t* kc = Kbase + ((size_t)l * 2 + 0) * MIMI_CAP * MIMI_D;
       uint16_t* vc = Kbase + ((size_t)l * 2 + 1) * MIMI_CAP * MIMI_D;
       for (int t = 0; t < T; t++) {
         int p = base + t;
+        float cs[MIMI_HD / 2], sn[MIMI_HD / 2];
+        for (int i = 0; i < MIMI_HD / 2; i++) {
+          float a = (float)p * invf[i];
+          cs[i] = cosf(a); sn[i] = sinf(a);
+        }
         float* row = tr_qkv + t * (3 * MIMI_D);
         for (int h = 0; h < MIMI_HEADS; h++) {
           float* q = row + h * MIMI_HD;
           float* kk = row + MIMI_D + h * MIMI_HD;
           for (int i = 0; i < MIMI_HD / 2; i++) {
-            float a = (float)p * invf[i];
-            float c = cosf(a), s = sinf(a);
+            float c = cs[i], s = sn[i];
             float q0 = q[2*i], q1 = q[2*i+1];
             q[2*i] = q0 * c - q1 * s; q[2*i+1] = q0 * s + q1 * c;
             float k0 = kk[2*i], k1 = kk[2*i+1];
@@ -1228,51 +1538,106 @@ struct MimiModel {
           }
         }
       }
-      for (int t = 0; t < T; t++) {
-        int qpos = base + t;
-        int kstart = qpos - (MIMI_CTX - 1);
-        if (kstart < 0) kstart = 0;
-        int nk = qpos - kstart + 1;
-        const float* row = tr_qkv + t * (3 * MIMI_D);
-        for (int h = 0; h < MIMI_HEADS; h++) {
-          const float* q = row + h * MIMI_HD;
-          for (int j = 0; j < nk; j++) {
-            int kpos = kstart + j;
-            int slot = kpos % MIMI_CAP;
-            const uint16_t* kd = kc + (size_t)slot * MIMI_D + h * MIMI_HD;
-            float s = 0.f;
-            for (int i = 0; i < MIMI_HD; i++) s += q[i] * f16_to_f32(kd[i]);
-            tr_scores[j] = s * inv_sqrt_d;
+      // Attention: convert K/V for the active window once into internal SRAM,
+      // compute scores for all 16 queries against 8 keys at a time, exact softmax,
+      // then block the weighted V sum over 8 output dims.
+      int kmin = base > (MIMI_CTX - 1) ? base - (MIMI_CTX - 1) : 0;
+      int kmax = base + T - 1;
+      int ulen = kmax - kmin + 1; // <= MIMI_CTX + T - 1 = 265
+      for (int h = 0; h < MIMI_HEADS; h++) {
+        // Pass 1: load keys into kvf as K^T [dim][key]
+        for (int k = 0; k < ulen; k++) {
+          int kpos = kmin + k;
+          int slot = kpos % MIMI_CAP;
+          const uint16_t* kd = kc + (size_t)slot * MIMI_D + h * MIMI_HD;
+          for (int i = 0; i < MIMI_HD; i++)
+            kvf[i * KT_STRIDE + k] = f16_to_f32(kd[i]);
+        }
+        float* S = tr_ff; // [16][256] scratch, free until the FFN
+        for (int t = 0; t < T; t++) {
+          int qpos = base + t;
+          int kstart = qpos - (MIMI_CTX - 1);
+          if (kstart < 0) kstart = 0;
+          int nk = qpos - kstart + 1;
+          const float* q = tr_qkv + t * (3 * MIMI_D) + h * MIMI_HD;
+          int koff = kstart - kmin;
+          float* srow = S + t * 256;
+          int j = 0;
+          for (; j + 8 <= nk; j += 8) {
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+            const float* kp = kvf + koff + j;
+            for (int i = 0; i < MIMI_HD; i++) {
+              float qv = q[i];
+              const float* kr = kp + i * KT_STRIDE;
+              a0 += qv * kr[0]; a1 += qv * kr[1]; a2 += qv * kr[2]; a3 += qv * kr[3];
+              a4 += qv * kr[4]; a5 += qv * kr[5]; a6 += qv * kr[6]; a7 += qv * kr[7];
+            }
+            srow[j+0] = a0 * inv_sqrt_d; srow[j+1] = a1 * inv_sqrt_d;
+            srow[j+2] = a2 * inv_sqrt_d; srow[j+3] = a3 * inv_sqrt_d;
+            srow[j+4] = a4 * inv_sqrt_d; srow[j+5] = a5 * inv_sqrt_d;
+            srow[j+6] = a6 * inv_sqrt_d; srow[j+7] = a7 * inv_sqrt_d;
           }
-          softmax_inplace(tr_scores, nk);
-          float* acc = tr_att + t * MIMI_D + h * MIMI_HD;
-          for (int i = 0; i < MIMI_HD; i++) acc[i] = 0.f;
-          for (int j = 0; j < nk; j++) {
-            float w = tr_scores[j];
-            int slot = (kstart + j) % MIMI_CAP;
-            const uint16_t* vd = vc + (size_t)slot * MIMI_D + h * MIMI_HD;
-            for (int i = 0; i < MIMI_HD; i++) acc[i] += w * f16_to_f32(vd[i]);
+          for (; j < nk; j++) {
+            float s = 0.f;
+            const float* kr = kvf + koff + j;
+            for (int i = 0; i < MIMI_HD; i++) s += q[i] * kr[i * KT_STRIDE];
+            srow[j] = s * inv_sqrt_d;
+          }
+          softmax_inplace(srow, nk);
+        }
+        // Pass 2: overwrite kvf with values [key][dim]
+        for (int k = 0; k < ulen; k++) {
+          int kpos = kmin + k;
+          int slot = kpos % MIMI_CAP;
+          const uint16_t* vd = vc + (size_t)slot * MIMI_D + h * MIMI_HD;
+          float* vr = kvf + k * MIMI_HD;
+          for (int i = 0; i < MIMI_HD; i++) vr[i] = f16_to_f32(vd[i]);
+        }
+        float* att_t = tr_norm_t; // [128][16] time-major attention output
+        for (int t = 0; t < T; t++) {
+          int qpos = base + t;
+          int kstart = qpos - (MIMI_CTX - 1);
+          if (kstart < 0) kstart = 0;
+          int nk = qpos - kstart + 1;
+          int koff = kstart - kmin;
+          const float* srow = S + t * 256;
+          for (int i0 = 0; i0 < MIMI_HD; i0 += 8) {
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+            const float* vp = kvf + koff * MIMI_HD + i0;
+            for (int j = 0; j < nk; j++) {
+              float w = srow[j];
+              a0 += w * vp[0]; a1 += w * vp[1]; a2 += w * vp[2]; a3 += w * vp[3];
+              a4 += w * vp[4]; a5 += w * vp[5]; a6 += w * vp[6]; a7 += w * vp[7];
+              vp += MIMI_HD;
+            }
+            att_t[(h * MIMI_HD + i0 + 0) * T + t] = a0;
+            att_t[(h * MIMI_HD + i0 + 1) * T + t] = a1;
+            att_t[(h * MIMI_HD + i0 + 2) * T + t] = a2;
+            att_t[(h * MIMI_HD + i0 + 3) * T + t] = a3;
+            att_t[(h * MIMI_HD + i0 + 4) * T + t] = a4;
+            att_t[(h * MIMI_HD + i0 + 5) * T + t] = a5;
+            att_t[(h * MIMI_HD + i0 + 6) * T + t] = a6;
+            att_t[(h * MIMI_HD + i0 + 7) * T + t] = a7;
           }
         }
       }
-      // attention output projection, batched over T
-      {
-        float tmp16[16 * MIMI_D];
-        linear_bf16_batch16(tmp16, ly.outp, nullptr, tr_att, MIMI_D, MIMI_D);
+      // attention output projection (input time-major [128][16] in tr_norm_t, output in tr_ff)
+      linear_bf16_batch16_tm(tr_ff, ly.outp, nullptr, tr_norm_t, MIMI_D, MIMI_D);
+      for (int t = 0; t < T; t++)
+        for (int i = 0; i < MIMI_D; i++)
+          x[t * MIMI_D + i] += tr_ff[t * MIMI_D + i] * bf16_at(ly.ls1 + 2 * i);
+      for (int t = 0; t < T; t++)
+        layernorm_t(tr_norm_t, T, t, x + t * MIMI_D, ly.n2w, ly.n2b, MIMI_D, 1e-5f);
+      linear_bf16_batch16_tm(tr_ff, ly.l1, nullptr, tr_norm_t, MIMI_D, MIMI_FF);
+      for (int i = 0; i < MIMI_FF; i++)
         for (int t = 0; t < T; t++)
-          for (int i = 0; i < MIMI_D; i++)
-            x[t * MIMI_D + i] += tmp16[t * MIMI_D + i] * bf16_at(ly.ls1 + 2 * i);
-      }
-      for (int t = 0; t < T; t++) layernorm(tr_norm + t * MIMI_D, x + t * MIMI_D, ly.n2w, ly.n2b, MIMI_D, 1e-5f);
-      linear_bf16_batch16(tr_ff, ly.l1, nullptr, tr_norm, MIMI_D, MIMI_FF);
-      for (int i = 0; i < T * MIMI_FF; i++) tr_ff[i] = gelu_erf(tr_ff[i]);
-      {
-        float tmp16[16 * MIMI_D];
-        linear_bf16_batch16(tmp16, ly.l2, nullptr, tr_ff, MIMI_FF, MIMI_D);
-        for (int t = 0; t < T; t++)
-          for (int i = 0; i < MIMI_D; i++)
-            x[t * MIMI_D + i] += tmp16[t * MIMI_D + i] * bf16_at(ly.ls2 + 2 * i);
-      }
+          tr_norm_t[i * T + t] = gelu_erf(tr_ff[t * MIMI_FF + i]);
+      linear_bf16_batch16_tm(tr_ff, ly.l2, nullptr, tr_norm_t, MIMI_FF, MIMI_D);
+      for (int t = 0; t < T; t++)
+        for (int i = 0; i < MIMI_D; i++)
+          x[t * MIMI_D + i] += tr_ff[t * MIMI_D + i] * bf16_at(ly.ls2 + 2 * i);
     }
     abs_off = base + T;
   }
@@ -1296,16 +1661,7 @@ struct MimiModel {
     convtr_stream(qout, 512, 1, 512, 32, 16, 512, up_w, nullptr, part_up, up);
     prof_mark("upsample");
     // input_proj 512 -> 128 for T=16 (weights read once per output)
-    for (int o = 0; o < MIMI_D; o++) {
-      const uint8_t* wrow = tr_in + (size_t)o * 512 * 2;
-      float acc[16];
-      for (int t = 0; t < 16; t++) acc[t] = 0.f;
-      for (int i = 0; i < 512; i++) {
-        float wv = bf16_at(wrow + 2 * i);
-        for (int t = 0; t < 16; t++) acc[t] += wv * up[i * 16 + t];
-      }
-      for (int t = 0; t < 16; t++) tr_x[t * MIMI_D + o] = acc[t];
-    }
+    linear_bf16_batch16_tm(tr_x, tr_in, nullptr, up, 512, MIMI_D);
     prof_mark("input_proj");
     transformer_forward(tr_x);
     prof_mark("transformer");
