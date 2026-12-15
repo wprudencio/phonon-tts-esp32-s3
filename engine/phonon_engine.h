@@ -402,19 +402,17 @@ static const float kErfCoeff[128][4] = {
 // Division-free erf: cubic Hermite table on [0,4] (128 intervals, max abs
 // error ~7e-8), clamped to 1 outside. Uses no software float division.
 static inline float fast_erff(float x) {
-  float ax = x >= 0.f ? x : -x;
-  float r;
-  if (ax >= 4.f) {
-    r = 1.f;
-  } else {
-    float s = ax * 32.f;
-    int idx = (int)s;
-    if (idx > 127) idx = 127;
-    float t = s - (float)idx;
-    const float* c = kErfCoeff[idx];
-    r = c[0] + t * (c[1] + t * (c[2] + t * c[3]));
-  }
-  return x >= 0.f ? r : -r;
+  uint32_t xb = f32_to_bits(x);
+  float ax = f32_from_bits(xb & 0x7fffffffu);
+  float s = ax * 32.f;
+  int idx = (int)s;
+  idx = idx > 127 ? 127 : idx;
+  float t = s - (float)idx;
+  t = t > 1.f ? 1.f : t;
+  const float* c = kErfCoeff[idx];
+  float r = c[0] + t * (c[1] + t * (c[2] + t * c[3]));
+  uint32_t rb = f32_to_bits(r) | (xb & 0x80000000u);
+  return f32_from_bits(rb);
 }
 
 static inline void fast_sincosf(float x, float* sin_out, float* cos_out) {
@@ -1409,7 +1407,16 @@ struct FlowModel {
       // ffn
       for (int t = 0; t < T; t++) layernorm(norm + t * D, x + t * D, ly.norm2_w, ly.norm2_b, D, 1e-5f);
       linear_q8_batch(ffh, ly.lin1, norm, D, FF, T);
-      for (int i = 0; i < T * FF; i++) ffh[i] = gelu_erf(ffh[i]);
+      {
+        int n = T * FF;
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+          float x0 = ffh[i], x1 = ffh[i + 1], x2 = ffh[i + 2], x3 = ffh[i + 3];
+          ffh[i] = gelu_erf(x0); ffh[i + 1] = gelu_erf(x1);
+          ffh[i + 2] = gelu_erf(x2); ffh[i + 3] = gelu_erf(x3);
+        }
+        for (; i < n; i++) ffh[i] = gelu_erf(ffh[i]);
+      }
       linear_q8_batch(norm, ly.lin2, ffh, FF, D, T);
       for (int t = 0; t < T; t++)
         for (int i = 0; i < D; i++) x[t * D + i] += norm[t * D + i];
@@ -2230,9 +2237,18 @@ struct MimiModel {
       for (int t = 0; t < T; t++)
         layernorm_t(tr_norm_t, T, t, x + t * MIMI_D, ly.n2w, ly.n2b, MIMI_D, 1e-5f);
       linear_bf16_batch16_tm(tr_ff, ly.l1, nullptr, tr_norm_t, MIMI_D, MIMI_FF);
-      for (int i = 0; i < MIMI_FF; i++)
-        for (int t = 0; t < T; t++)
-          tr_norm_t[i * T + t] = gelu_erf(tr_ff[t * MIMI_FF + i]);
+      for (int i = 0; i < MIMI_FF; i++) {
+        for (int t = 0; t < T; t += 4) {
+          float x0 = tr_ff[(t + 0) * MIMI_FF + i];
+          float x1 = tr_ff[(t + 1) * MIMI_FF + i];
+          float x2 = tr_ff[(t + 2) * MIMI_FF + i];
+          float x3 = tr_ff[(t + 3) * MIMI_FF + i];
+          tr_norm_t[i * T + t + 0] = gelu_erf(x0);
+          tr_norm_t[i * T + t + 1] = gelu_erf(x1);
+          tr_norm_t[i * T + t + 2] = gelu_erf(x2);
+          tr_norm_t[i * T + t + 3] = gelu_erf(x3);
+        }
+      }
       linear_bf16_batch16_tm(tr_ff, ly.l2, nullptr, tr_norm_t, MIMI_FF, MIMI_D);
       for (int t = 0; t < T; t++)
         for (int i = 0; i < MIMI_D; i++)
