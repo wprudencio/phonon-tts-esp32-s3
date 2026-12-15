@@ -1375,9 +1375,9 @@ struct MimiModel {
     kvf       = a; a += KV_BUF_FLOATS;          // 17152
     up        = a; a += UP_FLOATS;               // 8192 (persistent)
     // conv scratch overlay (same memory as transformer scratch, used after it)
-    wb = arena;                                  // 24576
-    xw = arena + 24576;                          // 2304
-    wf = arena + 24576 + 2304;                   // 512
+    wb = arena;                                  // 24576 (two 12288-half buffers)
+    xw = arena + 24576;                          // 2 x 2304 input windows
+    wf = arena + 24576 + 2 * 2304;               // 2 x 512 unpacked weight rows
     P = alloc_f(65536);
     Q = alloc_f(32768);
     R = alloc_f(32768);
@@ -1418,99 +1418,143 @@ struct MimiModel {
   // and optional ELU on the input (state stores post-ELU values). Time is processed in
   // blocks of 16 with the input window and output block in internal SRAM, so inner loops
   // never touch PSRAM.
+  struct Conv1dJob {
+    const float* x; int inC, T, outC, K;
+    const uint8_t* W; const uint8_t* bias;
+    float* prev; float* y; bool add, elu_in;
+    int mid;
+    float* xw[2]; float* wf[2];
+  };
+
+  static void conv1d_do_block(Conv1dJob* j, int t0, int tb, int tid, int o_begin, int o_end) {
+    const int inC = j->inC, T = j->T, K = j->K;
+    const bool add = j->add, elu_in = j->elu_in;
+    const float* x = j->x;
+    const uint8_t* W = j->W;
+    const uint8_t* bias = j->bias;
+    const float* prev = j->prev;
+    float* y = j->y;
+    const int P = K - 1;
+    const int wlen = tb + P;
+    float* xw = j->xw[tid];
+    float* wf = j->wf[tid];
+    // build input window [inC][wlen]: positions t0-P .. t0+tb-1
+    for (int i = 0; i < inC; i++) {
+      float* dst = xw + i * wlen;
+      const float* src = x + i * T;
+      for (int jj = 0; jj < wlen; jj++) {
+        int idx = t0 - P + jj;
+        float v;
+        if (idx < 0) v = (P > 0 && prev) ? prev[i * P + (P + idx)] : 0.f;
+        else v = src[idx];
+        if (elu_in) v = v > 0.f ? v : (fast_expf(v) - 1.f);
+        dst[jj] = v;
+      }
+    }
+    for (int o = o_begin; o < o_end; o++) {
+      float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+      for (int i = 0; i < inC; i++) {
+        const uint8_t* wrow = W + ((size_t)o * inC + i) * K * 2;
+        for (int kk = 0; kk < K; kk++) wf[i * K + kk] = bf16_at(wrow + 2 * kk);
+      }
+      float* yrow = y + o * T + t0;
+      int tt = 0;
+      if (K == 1) {
+        for (; tt + 8 <= tb; tt += 8) {
+          float a0 = bv + (add ? yrow[tt + 0] : 0.f);
+          float a1 = bv + (add ? yrow[tt + 1] : 0.f);
+          float a2 = bv + (add ? yrow[tt + 2] : 0.f);
+          float a3 = bv + (add ? yrow[tt + 3] : 0.f);
+          float a4 = bv + (add ? yrow[tt + 4] : 0.f);
+          float a5 = bv + (add ? yrow[tt + 5] : 0.f);
+          float a6 = bv + (add ? yrow[tt + 6] : 0.f);
+          float a7 = bv + (add ? yrow[tt + 7] : 0.f);
+          for (int i = 0; i < inC; i++) {
+            float wv = wf[i];
+            const float* xr = xw + i * wlen + tt;
+            a0 += xr[0] * wv; a1 += xr[1] * wv; a2 += xr[2] * wv; a3 += xr[3] * wv;
+            a4 += xr[4] * wv; a5 += xr[5] * wv; a6 += xr[6] * wv; a7 += xr[7] * wv;
+          }
+          yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
+          yrow[tt + 4] = a4; yrow[tt + 5] = a5; yrow[tt + 6] = a6; yrow[tt + 7] = a7;
+        }
+      } else if (K == 3) {
+        for (; tt + 8 <= tb; tt += 8) {
+          float a0 = bv + (add ? yrow[tt + 0] : 0.f);
+          float a1 = bv + (add ? yrow[tt + 1] : 0.f);
+          float a2 = bv + (add ? yrow[tt + 2] : 0.f);
+          float a3 = bv + (add ? yrow[tt + 3] : 0.f);
+          float a4 = bv + (add ? yrow[tt + 4] : 0.f);
+          float a5 = bv + (add ? yrow[tt + 5] : 0.f);
+          float a6 = bv + (add ? yrow[tt + 6] : 0.f);
+          float a7 = bv + (add ? yrow[tt + 7] : 0.f);
+          for (int i = 0; i < inC; i++) {
+            const float* xr = xw + i * wlen + tt;
+            const float* wr = wf + i * 3;
+            float w0 = wr[0], w1 = wr[1], w2 = wr[2];
+            a0 += xr[0] * w0; a1 += xr[1] * w0; a2 += xr[2] * w0; a3 += xr[3] * w0;
+            a4 += xr[4] * w0; a5 += xr[5] * w0; a6 += xr[6] * w0; a7 += xr[7] * w0;
+            a0 += xr[1] * w1; a1 += xr[2] * w1; a2 += xr[3] * w1; a3 += xr[4] * w1;
+            a4 += xr[5] * w1; a5 += xr[6] * w1; a6 += xr[7] * w1; a7 += xr[8] * w1;
+            a0 += xr[2] * w2; a1 += xr[3] * w2; a2 += xr[4] * w2; a3 += xr[5] * w2;
+            a4 += xr[6] * w2; a5 += xr[7] * w2; a6 += xr[8] * w2; a7 += xr[9] * w2;
+          }
+          yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
+          yrow[tt + 4] = a4; yrow[tt + 5] = a5; yrow[tt + 6] = a6; yrow[tt + 7] = a7;
+        }
+      }
+      for (; tt < tb; tt++) {
+        float acc = bv + (add ? yrow[tt] : 0.f);
+        for (int i = 0; i < inC; i++) {
+          const float* xr = xw + i * wlen + tt;
+          const float* wr = wf + i * K;
+          for (int kk = 0; kk < K; kk++) acc += xr[kk] * wr[kk];
+        }
+        yrow[tt] = acc;
+      }
+    }
+  }
+  static void conv1d_blocks_range(void* p, int b0, int b1) {
+    Conv1dJob* j = (Conv1dJob*)p;
+    int tid = (b0 >= j->mid) ? 1 : 0;
+    for (int b = b0; b < b1; b++) {
+      int t0 = b * 16;
+      int tb = j->T - t0; if (tb > 16) tb = 16;
+      conv1d_do_block(j, t0, tb, tid, 0, j->outC);
+    }
+  }
+  static void conv1d_o_range(void* p, int o0, int o1) {
+    Conv1dJob* j = (Conv1dJob*)p;
+    int tid = (o0 >= j->mid) ? 1 : 0;
+    conv1d_do_block(j, 0, j->T, tid, o0, o1);
+  }
+
   void conv1d_stream(const float* x, int inC, int T, int outC, int K,
                      const uint8_t* W, const uint8_t* bias, float* prev,
                      float* y, bool add, bool elu_in = false) {
-    const int P = K - 1;
-    const int TB = 16;
-    for (int t0 = 0; t0 < T; t0 += TB) {
-      int tb = T - t0; if (tb > TB) tb = TB;
-      const int wlen = tb + P;
-      // build input window [inC][wlen]: positions t0-P .. t0+tb-1
-      for (int i = 0; i < inC; i++) {
-        float* dst = xw + i * wlen;
-        const float* src = x + i * T;
-        for (int j = 0; j < wlen; j++) {
-          int idx = t0 - P + j;
-          float v;
-          if (idx < 0) v = (P > 0 && prev) ? prev[i * P + (P + idx)] : 0.f;
-          else v = src[idx];
-          if (elu_in) v = v > 0.f ? v : (fast_expf(v) - 1.f);
-          dst[j] = v;
-        }
-      }
-      for (int o = 0; o < outC; o++) {
-        float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
-        // unpack this output channel's weights into internal float buffer
-        for (int i = 0; i < inC; i++) {
-          const uint8_t* wrow = W + ((size_t)o * inC + i) * K * 2;
-          for (int kk = 0; kk < K; kk++) wf[i * K + kk] = bf16_at(wrow + 2 * kk);
-        }
-        float* yrow = y + o * T + t0;
-        int tt = 0;
-        if (K == 1) {
-          // 8 output samples in parallel: 8 independent FMA chains hide latency,
-          // weights and x window values are shared across the 8 outputs.
-          for (; tt + 8 <= tb; tt += 8) {
-            float a0 = bv + (add ? yrow[tt + 0] : 0.f);
-            float a1 = bv + (add ? yrow[tt + 1] : 0.f);
-            float a2 = bv + (add ? yrow[tt + 2] : 0.f);
-            float a3 = bv + (add ? yrow[tt + 3] : 0.f);
-            float a4 = bv + (add ? yrow[tt + 4] : 0.f);
-            float a5 = bv + (add ? yrow[tt + 5] : 0.f);
-            float a6 = bv + (add ? yrow[tt + 6] : 0.f);
-            float a7 = bv + (add ? yrow[tt + 7] : 0.f);
-            for (int i = 0; i < inC; i++) {
-              float wv = wf[i];
-              const float* xr = xw + i * wlen + tt;
-              a0 += xr[0] * wv; a1 += xr[1] * wv; a2 += xr[2] * wv; a3 += xr[3] * wv;
-              a4 += xr[4] * wv; a5 += xr[5] * wv; a6 += xr[6] * wv; a7 += xr[7] * wv;
-            }
-            yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
-            yrow[tt + 4] = a4; yrow[tt + 5] = a5; yrow[tt + 6] = a6; yrow[tt + 7] = a7;
-          }
-        } else if (K == 3) {
-          for (; tt + 8 <= tb; tt += 8) {
-            float a0 = bv + (add ? yrow[tt + 0] : 0.f);
-            float a1 = bv + (add ? yrow[tt + 1] : 0.f);
-            float a2 = bv + (add ? yrow[tt + 2] : 0.f);
-            float a3 = bv + (add ? yrow[tt + 3] : 0.f);
-            float a4 = bv + (add ? yrow[tt + 4] : 0.f);
-            float a5 = bv + (add ? yrow[tt + 5] : 0.f);
-            float a6 = bv + (add ? yrow[tt + 6] : 0.f);
-            float a7 = bv + (add ? yrow[tt + 7] : 0.f);
-            for (int i = 0; i < inC; i++) {
-              const float* xr = xw + i * wlen + tt;
-              const float* wr = wf + i * 3;
-              float w0 = wr[0], w1 = wr[1], w2 = wr[2];
-              a0 += xr[0] * w0; a1 += xr[1] * w0; a2 += xr[2] * w0; a3 += xr[3] * w0;
-              a4 += xr[4] * w0; a5 += xr[5] * w0; a6 += xr[6] * w0; a7 += xr[7] * w0;
-              a0 += xr[1] * w1; a1 += xr[2] * w1; a2 += xr[3] * w1; a3 += xr[4] * w1;
-              a4 += xr[5] * w1; a5 += xr[6] * w1; a6 += xr[7] * w1; a7 += xr[8] * w1;
-              a0 += xr[2] * w2; a1 += xr[3] * w2; a2 += xr[4] * w2; a3 += xr[5] * w2;
-              a4 += xr[6] * w2; a5 += xr[7] * w2; a6 += xr[8] * w2; a7 += xr[9] * w2;
-            }
-            yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
-            yrow[tt + 4] = a4; yrow[tt + 5] = a5; yrow[tt + 6] = a6; yrow[tt + 7] = a7;
-          }
-        }
-        for (; tt < tb; tt++) {
-          float acc = bv + (add ? yrow[tt] : 0.f);
-          for (int i = 0; i < inC; i++) {
-            const float* xr = xw + i * wlen + tt;
-            const float* wr = wf + i * K;
-            for (int kk = 0; kk < K; kk++) acc += xr[kk] * wr[kk];
-          }
-          yrow[tt] = acc;
-        }
-      }
+    Conv1dJob j;
+    j.x = x; j.inC = inC; j.T = T; j.outC = outC; j.K = K;
+    j.W = W; j.bias = bias; j.prev = prev; j.y = y;
+    j.add = add; j.elu_in = elu_in;
+    j.xw[0] = xw; j.xw[1] = xw + 2304;
+    j.wf[0] = wf; j.wf[1] = wf + 512;
+    int nb = (T + 15) / 16;
+    if (nb <= 1) {
+      // single block: split output channels; window build is cheap here
+      j.mid = outC / 2;
+      run_parallel_range(0, outC, conv1d_o_range, &j);
+    } else {
+      // split time blocks (no duplicated ELU/window work)
+      j.mid = nb / 2;
+      run_parallel_range(0, nb, conv1d_blocks_range, &j);
     }
+    const int P = K - 1;
     if (P > 0 && prev) {
       for (int i = 0; i < inC; i++) {
-        for (int j = 0; j < P; j++) {
-          float v = x[i * T + (T - P) + j];
+        for (int jj = 0; jj < P; jj++) {
+          float v = x[i * T + (T - P) + jj];
           if (elu_in) v = v > 0.f ? v : (fast_expf(v) - 1.f);
-          prev[i * P + j] = v;
+          prev[i * P + jj] = v;
         }
       }
     }
@@ -1521,6 +1565,175 @@ struct MimiModel {
   // Output channels are processed in blocks; each block's weights are unpacked into
   // internal SRAM in [i][kk][o_in_block] layout so the inner loop avoids flash cache
   // thrashing and reads x once per output position per block.
+  struct ConvtrJob {
+    const float* x; int inC, T, outC, K, stride, pt, outLen, bsz, nblocks, mid;
+    const uint8_t* W; const uint8_t* bias;
+    float* partial; float* y;
+    float* wb[2];
+  };
+
+  static void convtr_do_block(ConvtrJob* j, int ob, int nb, int tid) {
+    const int inC = j->inC, T = j->T, outC = j->outC, K = j->K;
+    const int stride = j->stride, pt = j->pt, outLen = j->outLen;
+    const float* x = j->x;
+    const uint8_t* W = j->W;
+    const uint8_t* bias = j->bias;
+    float* partial = j->partial;
+    float* y = j->y;
+    float* wb = j->wb[tid];
+    if (nb == 8) {
+      for (int i = 0; i < inC; i++) {
+        const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
+        for (int jj = 0; jj < 8; jj++) {
+          const uint8_t* wj = wi + (size_t)jj * K * 2;
+          for (int kk = 0; kk < K; kk++)
+            wb[(i * K + kk) * 8 + jj] = bf16_at(wj + 2 * kk);
+        }
+      }
+      float b0 = bias ? bf16_at(bias + 2 * (ob + 0)) : 0.f;
+      float b1 = bias ? bf16_at(bias + 2 * (ob + 1)) : 0.f;
+      float b2 = bias ? bf16_at(bias + 2 * (ob + 2)) : 0.f;
+      float b3 = bias ? bf16_at(bias + 2 * (ob + 3)) : 0.f;
+      float b4 = bias ? bf16_at(bias + 2 * (ob + 4)) : 0.f;
+      float b5 = bias ? bf16_at(bias + 2 * (ob + 5)) : 0.f;
+      float b6 = bias ? bf16_at(bias + 2 * (ob + 6)) : 0.f;
+      float b7 = bias ? bf16_at(bias + 2 * (ob + 7)) : 0.f;
+      for (int r = 0; r < outLen + pt; r++) {
+        int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+        int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+        float a0, a1, a2, a3, a4, a5, a6, a7;
+        if (r < outLen) {
+          if (r < pt) {
+            a0 = b0 + partial[(ob + 0) * pt + r];
+            a1 = b1 + partial[(ob + 1) * pt + r];
+            a2 = b2 + partial[(ob + 2) * pt + r];
+            a3 = b3 + partial[(ob + 3) * pt + r];
+            a4 = b4 + partial[(ob + 4) * pt + r];
+            a5 = b5 + partial[(ob + 5) * pt + r];
+            a6 = b6 + partial[(ob + 6) * pt + r];
+            a7 = b7 + partial[(ob + 7) * pt + r];
+          } else {
+            a0 = b0 + 0.f; a1 = b1 + 0.f; a2 = b2 + 0.f; a3 = b3 + 0.f;
+            a4 = b4 + 0.f; a5 = b5 + 0.f; a6 = b6 + 0.f; a7 = b7 + 0.f;
+          }
+        } else {
+          a0 = a1 = a2 = a3 = a4 = a5 = a6 = a7 = 0.f;
+        }
+        for (int t = tmin; t <= tmax; t++) {
+          int kk = r - t * stride;
+          const float* w = wb + kk * 8;
+          const float* xp = x + t;
+          for (int i = 0; i < inC; i++) {
+            float xv = xp[i * T];
+            a0 += xv * w[0]; a1 += xv * w[1]; a2 += xv * w[2]; a3 += xv * w[3];
+            a4 += xv * w[4]; a5 += xv * w[5]; a6 += xv * w[6]; a7 += xv * w[7];
+            w += K * 8;
+          }
+        }
+        if (r < outLen) {
+          y[(ob + 0) * outLen + r] = a0; y[(ob + 1) * outLen + r] = a1;
+          y[(ob + 2) * outLen + r] = a2; y[(ob + 3) * outLen + r] = a3;
+          y[(ob + 4) * outLen + r] = a4; y[(ob + 5) * outLen + r] = a5;
+          y[(ob + 6) * outLen + r] = a6; y[(ob + 7) * outLen + r] = a7;
+        } else {
+          int pr = r - outLen;
+          partial[(ob + 0) * pt + pr] = a0; partial[(ob + 1) * pt + pr] = a1;
+          partial[(ob + 2) * pt + pr] = a2; partial[(ob + 3) * pt + pr] = a3;
+          partial[(ob + 4) * pt + pr] = a4; partial[(ob + 5) * pt + pr] = a5;
+          partial[(ob + 6) * pt + pr] = a6; partial[(ob + 7) * pt + pr] = a7;
+        }
+      }
+    } else if (nb == 4) {
+      for (int i = 0; i < inC; i++) {
+        const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
+        for (int jj = 0; jj < 4; jj++) {
+          const uint8_t* wj = wi + (size_t)jj * K * 2;
+          for (int kk = 0; kk < K; kk++)
+            wb[(i * K + kk) * 4 + jj] = bf16_at(wj + 2 * kk);
+        }
+      }
+      float b0 = bias ? bf16_at(bias + 2 * (ob + 0)) : 0.f;
+      float b1 = bias ? bf16_at(bias + 2 * (ob + 1)) : 0.f;
+      float b2 = bias ? bf16_at(bias + 2 * (ob + 2)) : 0.f;
+      float b3 = bias ? bf16_at(bias + 2 * (ob + 3)) : 0.f;
+      for (int r = 0; r < outLen + pt; r++) {
+        int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+        int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+        float a0, a1, a2, a3;
+        if (r < outLen) {
+          if (r < pt) {
+            a0 = b0 + partial[(ob + 0) * pt + r];
+            a1 = b1 + partial[(ob + 1) * pt + r];
+            a2 = b2 + partial[(ob + 2) * pt + r];
+            a3 = b3 + partial[(ob + 3) * pt + r];
+          } else {
+            a0 = b0 + 0.f; a1 = b1 + 0.f; a2 = b2 + 0.f; a3 = b3 + 0.f;
+          }
+        } else {
+          a0 = a1 = a2 = a3 = 0.f;
+        }
+        for (int t = tmin; t <= tmax; t++) {
+          int kk = r - t * stride;
+          const float* w = wb + kk * 4;
+          const float* xp = x + t;
+          for (int i = 0; i < inC; i++) {
+            float xv = xp[i * T];
+            a0 += xv * w[0]; a1 += xv * w[1]; a2 += xv * w[2]; a3 += xv * w[3];
+            w += K * 4;
+          }
+        }
+        if (r < outLen) {
+          y[(ob + 0) * outLen + r] = a0; y[(ob + 1) * outLen + r] = a1;
+          y[(ob + 2) * outLen + r] = a2; y[(ob + 3) * outLen + r] = a3;
+        } else {
+          int pr = r - outLen;
+          partial[(ob + 0) * pt + pr] = a0; partial[(ob + 1) * pt + pr] = a1;
+          partial[(ob + 2) * pt + pr] = a2; partial[(ob + 3) * pt + pr] = a3;
+        }
+      }
+    } else {
+      for (int i = 0; i < inC; i++) {
+        const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
+        for (int jj = 0; jj < nb; jj++) {
+          const uint8_t* wj = wi + (size_t)jj * K * 2;
+          for (int kk = 0; kk < K; kk++)
+            wb[(i * K + kk) * nb + jj] = bf16_at(wj + 2 * kk);
+        }
+      }
+      for (int r = 0; r < outLen + pt; r++) {
+        int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+        int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+        float acc[8];
+        for (int jj = 0; jj < nb; jj++) {
+          int o = ob + jj;
+          acc[jj] = (r < outLen) ? ((bias ? bf16_at(bias + 2 * o) : 0.f) + (r < pt ? partial[o * pt + r] : 0.f)) : 0.f;
+        }
+        for (int t = tmin; t <= tmax; t++) {
+          int kk = r - t * stride;
+          for (int i = 0; i < inC; i++) {
+            float xv = x[i * T + t];
+            const float* w = wb + (i * K + kk) * nb;
+            for (int jj = 0; jj < nb; jj++) acc[jj] += xv * w[jj];
+          }
+        }
+        if (r < outLen) {
+          for (int jj = 0; jj < nb; jj++) y[(ob + jj) * outLen + r] = acc[jj];
+        } else {
+          for (int jj = 0; jj < nb; jj++) partial[(ob + jj) * pt + (r - outLen)] = acc[jj];
+        }
+      }
+    }
+  }
+  static void convtr_range(void* p, int b0, int b1) {
+    ConvtrJob* j = (ConvtrJob*)p;
+    int tid = (b0 >= j->mid) ? 1 : 0;
+    for (int b = b0; b < b1; b++) {
+      int ob = b * j->bsz;
+      int nb = j->outC - ob; if (nb > j->bsz) nb = j->bsz;
+      convtr_do_block(j, ob, nb, tid);
+    }
+  }
+
   void convtr_stream(const float* x, int inC, int T, int outC, int K, int stride, int groups,
                      const uint8_t* W, const uint8_t* bias, float* partial, float* y) {
     const int pt = K - stride;
@@ -1564,106 +1777,21 @@ struct MimiModel {
       }
       return;
     }
-    // groups == 1: 8 output channels per block, explicit accumulators in registers.
-    for (int ob = 0; ob < outC; ob += 8) {
-      int nb = outC - ob; if (nb > 8) nb = 8;
-      if (nb == 8) {
-        // W layout: [i][o][kk]; for an 8-channel block the weights are contiguous.
-        for (int i = 0; i < inC; i++) {
-          const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
-          for (int j = 0; j < 8; j++) {
-            const uint8_t* wj = wi + (size_t)j * K * 2;
-            for (int kk = 0; kk < K; kk++)
-              wb[(i * K + kk) * 8 + j] = bf16_at(wj + 2 * kk);
-          }
-        }
-        float b0 = bias ? bf16_at(bias + 2 * (ob + 0)) : 0.f;
-        float b1 = bias ? bf16_at(bias + 2 * (ob + 1)) : 0.f;
-        float b2 = bias ? bf16_at(bias + 2 * (ob + 2)) : 0.f;
-        float b3 = bias ? bf16_at(bias + 2 * (ob + 3)) : 0.f;
-        float b4 = bias ? bf16_at(bias + 2 * (ob + 4)) : 0.f;
-        float b5 = bias ? bf16_at(bias + 2 * (ob + 5)) : 0.f;
-        float b6 = bias ? bf16_at(bias + 2 * (ob + 6)) : 0.f;
-        float b7 = bias ? bf16_at(bias + 2 * (ob + 7)) : 0.f;
-        for (int r = 0; r < outLen + pt; r++) {
-          int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
-          int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
-          float a0, a1, a2, a3, a4, a5, a6, a7;
-          if (r < outLen) {
-            if (r < pt) {
-              a0 = b0 + partial[(ob + 0) * pt + r];
-              a1 = b1 + partial[(ob + 1) * pt + r];
-              a2 = b2 + partial[(ob + 2) * pt + r];
-              a3 = b3 + partial[(ob + 3) * pt + r];
-              a4 = b4 + partial[(ob + 4) * pt + r];
-              a5 = b5 + partial[(ob + 5) * pt + r];
-              a6 = b6 + partial[(ob + 6) * pt + r];
-              a7 = b7 + partial[(ob + 7) * pt + r];
-            } else {
-              a0 = b0 + 0.f; a1 = b1 + 0.f; a2 = b2 + 0.f; a3 = b3 + 0.f;
-              a4 = b4 + 0.f; a5 = b5 + 0.f; a6 = b6 + 0.f; a7 = b7 + 0.f;
-            }
-          } else {
-            a0 = a1 = a2 = a3 = a4 = a5 = a6 = a7 = 0.f;
-          }
-          for (int t = tmin; t <= tmax; t++) {
-            int kk = r - t * stride;
-            const float* w = wb + kk * 8;
-            const float* xp = x + t;
-            for (int i = 0; i < inC; i++) {
-              float xv = xp[i * T];
-              a0 += xv * w[0]; a1 += xv * w[1]; a2 += xv * w[2]; a3 += xv * w[3];
-              a4 += xv * w[4]; a5 += xv * w[5]; a6 += xv * w[6]; a7 += xv * w[7];
-              w += K * 8;
-            }
-          }
-          if (r < outLen) {
-            y[(ob + 0) * outLen + r] = a0; y[(ob + 1) * outLen + r] = a1;
-            y[(ob + 2) * outLen + r] = a2; y[(ob + 3) * outLen + r] = a3;
-            y[(ob + 4) * outLen + r] = a4; y[(ob + 5) * outLen + r] = a5;
-            y[(ob + 6) * outLen + r] = a6; y[(ob + 7) * outLen + r] = a7;
-          } else {
-            int pr = r - outLen;
-            partial[(ob + 0) * pt + pr] = a0; partial[(ob + 1) * pt + pr] = a1;
-            partial[(ob + 2) * pt + pr] = a2; partial[(ob + 3) * pt + pr] = a3;
-            partial[(ob + 4) * pt + pr] = a4; partial[(ob + 5) * pt + pr] = a5;
-            partial[(ob + 6) * pt + pr] = a6; partial[(ob + 7) * pt + pr] = a7;
-          }
-        }
-      } else {
-        // generic tail (< 8 channels)
-        for (int i = 0; i < inC; i++) {
-          const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
-          for (int j = 0; j < nb; j++) {
-            const uint8_t* wj = wi + (size_t)j * K * 2;
-            for (int kk = 0; kk < K; kk++)
-              wb[(i * K + kk) * nb + j] = bf16_at(wj + 2 * kk);
-          }
-        }
-        for (int r = 0; r < outLen + pt; r++) {
-          int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
-          int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
-          float acc[8];
-          for (int j = 0; j < nb; j++) {
-            int o = ob + j;
-            acc[j] = (r < outLen) ? ((bias ? bf16_at(bias + 2 * o) : 0.f) + (r < pt ? partial[o * pt + r] : 0.f)) : 0.f;
-          }
-          for (int t = tmin; t <= tmax; t++) {
-            int kk = r - t * stride;
-            for (int i = 0; i < inC; i++) {
-              float xv = x[i * T + t];
-              const float* w = wb + (i * K + kk) * nb;
-              for (int j = 0; j < nb; j++) acc[j] += xv * w[j];
-            }
-          }
-          if (r < outLen) {
-            for (int j = 0; j < nb; j++) y[(ob + j) * outLen + r] = acc[j];
-          } else {
-            for (int j = 0; j < nb; j++) partial[(ob + j) * pt + (r - outLen)] = acc[j];
-          }
-        }
-      }
-    }
+    // groups == 1: split output-channel blocks across both cores. Each thread
+    // has its own 12288-float weight unpack buffer (halves of wb).
+    int bsz = 8;
+    if ((long long)inC * K * bsz > 12288) bsz = 4;
+    if ((long long)inC * K * bsz > 12288) bsz = 1;
+    if (bsz > outC) bsz = outC;
+    int nblocks = (outC + bsz - 1) / bsz;
+    ConvtrJob j;
+    j.x = x; j.inC = inC; j.T = T; j.outC = outC; j.K = K;
+    j.stride = stride; j.pt = pt; j.outLen = outLen;
+    j.bsz = bsz; j.nblocks = nblocks;
+    j.W = W; j.bias = bias; j.partial = partial; j.y = y;
+    j.wb[0] = wb; j.wb[1] = wb + 12288;
+    j.mid = nblocks / 2;
+    run_parallel_range(0, nblocks, convtr_range, &j);
   }
 
   // k1 linear conv adding into y (residual); input already ELU'd.
