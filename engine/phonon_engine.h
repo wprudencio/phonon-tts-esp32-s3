@@ -774,7 +774,10 @@ static inline void lin16_half_asm(float* y, const uint8_t* row, const float* x,
     "mov.s f13, f8\n"
     "mov.s f14, f8\n"
     "mov.s f15, f8\n"
-    "1:\n"
+    "srli %3, %3, 4\n"
+    "2:\n"
+    "movi a10, 16\n"
+    "loop a10, 1f\n"
     "l16ui a8, %0, 0\n"
     "lsi f1, %1, 0\n"
     "lsi f2, %1, 4\n"
@@ -796,8 +799,9 @@ static inline void lin16_half_asm(float* y, const uint8_t* row, const float* x,
     "madd.s f15, f1, f0\n"
     "addi %0, %0, 2\n"
     "addi %1, %1, 64\n"
+    "1:\n"
     "addi %3, %3, -1\n"
-    "bnez %3, 1b\n"
+    "bnez %3, 2b\n"
     "ssi f8, %2, 0\n"
     "add %2, %2, %4\n"
     "ssi f9, %2, 0\n"
@@ -815,7 +819,7 @@ static inline void lin16_half_asm(float* y, const uint8_t* row, const float* x,
     "ssi f15, %2, 0\n"
     : "+r"(rp), "+r"(xp), "+r"(yp), "+r"(cnt), "+r"(ystride)
     :
-    : "a8", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
+    : "a8", "a10", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
       "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "memory"
   );
 }
@@ -831,7 +835,7 @@ static void linear_bf16_batch16_tm_range(void* p, int o_begin, int o_end) {
   for (int o = o_begin; o < o_end; o++) {
     const uint8_t* row = w + (size_t)o * in * 2;
 #ifdef ESP_PLATFORM
-    if (!bias) {
+    if (!bias && (in & 15) == 0) {
       lin16_half_asm(y + o, row, x, in, out, 0);
       lin16_half_asm(y + o, row, x, in, out, 8);
       continue;
@@ -1530,8 +1534,10 @@ struct MimiModel {
   static constexpr int KT_STRIDE = 268;      // >= MIMI_CTX + 16 - 1 = 265
   static constexpr int TR_BASE_FLOATS = 16 * MIMI_D + 384 * 16 + 16 * 3 * MIMI_D + 16 * MIMI_FF; // 20480
   static constexpr int KV_BUF_FLOATS = KT_STRIDE * MIMI_HD; // 17152
-  static constexpr int UP_FLOATS = 512 * 16; // 8192
-  static constexpr int ARENA_FLOATS = TR_BASE_FLOATS + KV_BUF_FLOATS + UP_FLOATS; // 45824
+  static constexpr int UP_FLOATS = 512 * 16; // 8192 (overlays kvf: up is consumed before attention)
+  static constexpr int CONV_FLOATS = 2 * 24576 + 2 * 2304 + 2 * 512; // 54784
+  static constexpr int ARENA_FLOATS = CONV_FLOATS > (TR_BASE_FLOATS + KV_BUF_FLOATS)
+                                    ? CONV_FLOATS : (TR_BASE_FLOATS + KV_BUF_FLOATS);
   float* arena;
   float* tr_x; float* tr_norm_t; float* tr_qkv; float* tr_ff;
   float* kvf; // per-head union window: K transposed [HD][KT_STRIDE] then reused for V [len][HD]
@@ -1624,11 +1630,11 @@ struct MimiModel {
     tr_qkv    = a; a += 16 * 3 * MIMI_D;        // 6144
     tr_ff     = a; a += 16 * MIMI_FF;           // 6144 (also attention score scratch)
     kvf       = a; a += KV_BUF_FLOATS;          // 17152
-    up        = a; a += UP_FLOATS;               // 8192 (persistent)
+    up        = kvf;                             // shares kvf (4096..8191 used by upsample)
     // conv scratch overlay (same memory as transformer scratch, used after it)
-    wb = arena;                                  // 24576 (two 12288-half buffers)
-    xw = arena + 24576;                          // 2 x 2304 input windows
-    wf = arena + 24576 + 2 * 2304;               // 2 x 512 unpacked weight rows
+    wb = arena;                                  // 2 x 24576 weight unpack buffers
+    xw = arena + 2 * 24576;                      // 2 x 2304 input windows
+    wf = arena + 2 * 24576 + 2 * 2304;           // 2 x 512 unpacked weight rows
     P = alloc_f(65536);
     Q = alloc_f(32768);
     R = alloc_f(32768);
@@ -1822,6 +1828,57 @@ struct MimiModel {
   // Output channels are processed in blocks; each block's weights are unpacked into
   // internal SRAM in [i][kk][o_in_block] layout so the inner loop avoids flash cache
   // thrashing and reads x once per output position per block.
+#ifdef ESP_PLATFORM
+  // Hand-scheduled 8-output convtr inner loop: 8 accumulators in f8-f15,
+  // weight loads grouped 4 at a time to hide lsi latency.
+  static inline void convtr_dot8_asm(float* acc, const float* xp, const float* wp,
+                                     int cnt, int xstride, int wstep) {
+    __asm__ __volatile__(
+      "lsi f8, %3, 0\n"
+      "lsi f9, %3, 4\n"
+      "lsi f10, %3, 8\n"
+      "lsi f11, %3, 12\n"
+      "lsi f12, %3, 16\n"
+      "lsi f13, %3, 20\n"
+      "lsi f14, %3, 24\n"
+      "lsi f15, %3, 28\n"
+      "loop %2, 1f\n"
+      "lsi f0, %0, 0\n"
+      "lsi f1, %1, 0\n"
+      "lsi f2, %1, 4\n"
+      "lsi f3, %1, 8\n"
+      "lsi f4, %1, 12\n"
+      "madd.s f8, f0, f1\n"
+      "madd.s f9, f0, f2\n"
+      "madd.s f10, f0, f3\n"
+      "madd.s f11, f0, f4\n"
+      "lsi f1, %1, 16\n"
+      "lsi f2, %1, 20\n"
+      "lsi f3, %1, 24\n"
+      "lsi f4, %1, 28\n"
+      "madd.s f12, f0, f1\n"
+      "madd.s f13, f0, f2\n"
+      "madd.s f14, f0, f3\n"
+      "madd.s f15, f0, f4\n"
+      "add %0, %0, %4\n"
+      "add %1, %1, %5\n"
+      "1:\n"
+      "ssi f8, %3, 0\n"
+      "ssi f9, %3, 4\n"
+      "ssi f10, %3, 8\n"
+      "ssi f11, %3, 12\n"
+      "ssi f12, %3, 16\n"
+      "ssi f13, %3, 20\n"
+      "ssi f14, %3, 24\n"
+      "ssi f15, %3, 28\n"
+      : "+r"(xp), "+r"(wp), "+r"(cnt)
+      : "r"(acc), "r"(xstride), "r"(wstep)
+      : "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
+        "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "memory"
+    );
+  }
+#endif
+
   struct ConvtrJob {
     const float* x; int inC, T, outC, K, stride, pt, outLen, bsz, nblocks, mid;
     const uint8_t* W; const uint8_t* bias;
@@ -1858,46 +1915,50 @@ struct MimiModel {
       for (int r = 0; r < outLen + pt; r++) {
         int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
         int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
-        float a0, a1, a2, a3, a4, a5, a6, a7;
+        float acc[8];
         if (r < outLen) {
           if (r < pt) {
-            a0 = b0 + partial[(ob + 0) * pt + r];
-            a1 = b1 + partial[(ob + 1) * pt + r];
-            a2 = b2 + partial[(ob + 2) * pt + r];
-            a3 = b3 + partial[(ob + 3) * pt + r];
-            a4 = b4 + partial[(ob + 4) * pt + r];
-            a5 = b5 + partial[(ob + 5) * pt + r];
-            a6 = b6 + partial[(ob + 6) * pt + r];
-            a7 = b7 + partial[(ob + 7) * pt + r];
+            acc[0] = b0 + partial[(ob + 0) * pt + r];
+            acc[1] = b1 + partial[(ob + 1) * pt + r];
+            acc[2] = b2 + partial[(ob + 2) * pt + r];
+            acc[3] = b3 + partial[(ob + 3) * pt + r];
+            acc[4] = b4 + partial[(ob + 4) * pt + r];
+            acc[5] = b5 + partial[(ob + 5) * pt + r];
+            acc[6] = b6 + partial[(ob + 6) * pt + r];
+            acc[7] = b7 + partial[(ob + 7) * pt + r];
           } else {
-            a0 = b0 + 0.f; a1 = b1 + 0.f; a2 = b2 + 0.f; a3 = b3 + 0.f;
-            a4 = b4 + 0.f; a5 = b5 + 0.f; a6 = b6 + 0.f; a7 = b7 + 0.f;
+            acc[0] = b0 + 0.f; acc[1] = b1 + 0.f; acc[2] = b2 + 0.f; acc[3] = b3 + 0.f;
+            acc[4] = b4 + 0.f; acc[5] = b5 + 0.f; acc[6] = b6 + 0.f; acc[7] = b7 + 0.f;
           }
         } else {
-          a0 = a1 = a2 = a3 = a4 = a5 = a6 = a7 = 0.f;
+          acc[0] = acc[1] = acc[2] = acc[3] = acc[4] = acc[5] = acc[6] = acc[7] = 0.f;
         }
         for (int t = tmin; t <= tmax; t++) {
           int kk = r - t * stride;
           const float* w = wb + kk * 8;
           const float* xp = x + t;
+#ifdef ESP_PLATFORM
+          convtr_dot8_asm(acc, xp, w, inC, T * 4, K * 8 * 4);
+#else
           for (int i = 0; i < inC; i++) {
             float xv = xp[i * T];
-            a0 += xv * w[0]; a1 += xv * w[1]; a2 += xv * w[2]; a3 += xv * w[3];
-            a4 += xv * w[4]; a5 += xv * w[5]; a6 += xv * w[6]; a7 += xv * w[7];
+            acc[0] += xv * w[0]; acc[1] += xv * w[1]; acc[2] += xv * w[2]; acc[3] += xv * w[3];
+            acc[4] += xv * w[4]; acc[5] += xv * w[5]; acc[6] += xv * w[6]; acc[7] += xv * w[7];
             w += K * 8;
           }
+#endif
         }
         if (r < outLen) {
-          y[(ob + 0) * outLen + r] = a0; y[(ob + 1) * outLen + r] = a1;
-          y[(ob + 2) * outLen + r] = a2; y[(ob + 3) * outLen + r] = a3;
-          y[(ob + 4) * outLen + r] = a4; y[(ob + 5) * outLen + r] = a5;
-          y[(ob + 6) * outLen + r] = a6; y[(ob + 7) * outLen + r] = a7;
+          y[(ob + 0) * outLen + r] = acc[0]; y[(ob + 1) * outLen + r] = acc[1];
+          y[(ob + 2) * outLen + r] = acc[2]; y[(ob + 3) * outLen + r] = acc[3];
+          y[(ob + 4) * outLen + r] = acc[4]; y[(ob + 5) * outLen + r] = acc[5];
+          y[(ob + 6) * outLen + r] = acc[6]; y[(ob + 7) * outLen + r] = acc[7];
         } else {
           int pr = r - outLen;
-          partial[(ob + 0) * pt + pr] = a0; partial[(ob + 1) * pt + pr] = a1;
-          partial[(ob + 2) * pt + pr] = a2; partial[(ob + 3) * pt + pr] = a3;
-          partial[(ob + 4) * pt + pr] = a4; partial[(ob + 5) * pt + pr] = a5;
-          partial[(ob + 6) * pt + pr] = a6; partial[(ob + 7) * pt + pr] = a7;
+          partial[(ob + 0) * pt + pr] = acc[0]; partial[(ob + 1) * pt + pr] = acc[1];
+          partial[(ob + 2) * pt + pr] = acc[2]; partial[(ob + 3) * pt + pr] = acc[3];
+          partial[(ob + 4) * pt + pr] = acc[4]; partial[(ob + 5) * pt + pr] = acc[5];
+          partial[(ob + 6) * pt + pr] = acc[6]; partial[(ob + 7) * pt + pr] = acc[7];
         }
       }
     } else if (nb == 4) {
@@ -2037,8 +2098,8 @@ struct MimiModel {
     // groups == 1: split output-channel blocks across both cores. Each thread
     // has its own 12288-float weight unpack buffer (halves of wb).
     int bsz = 8;
-    if ((long long)inC * K * bsz > 12288) bsz = 4;
-    if ((long long)inC * K * bsz > 12288) bsz = 1;
+    if ((long long)inC * K * bsz > 24576) bsz = 4;
+    if ((long long)inC * K * bsz > 24576) bsz = 1;
     if (bsz > outC) bsz = outC;
     int nblocks = (outC + bsz - 1) / bsz;
     ConvtrJob j;
@@ -2046,7 +2107,7 @@ struct MimiModel {
     j.stride = stride; j.pt = pt; j.outLen = outLen;
     j.bsz = bsz; j.nblocks = nblocks;
     j.W = W; j.bias = bias; j.partial = partial; j.y = y;
-    j.wb[0] = wb; j.wb[1] = wb + 12288;
+    j.wb[0] = wb; j.wb[1] = wb + 24576;
     j.mid = nblocks / 2;
     run_parallel_range(0, nblocks, convtr_range, &j);
   }
