@@ -137,6 +137,82 @@ static inline void bf16_to_vec(float* dst, const uint8_t* src, int n) {
 }
 
 // ---------------------------------------------------------------------------
+// Fast float math (the IDF libm expf/erff/cosf cost 130-240 cycles per call,
+// which dominated ELU, softmax, GELU and RoPE). Accurate to a few ulp.
+// ---------------------------------------------------------------------------
+static inline float f32_from_bits(uint32_t u) {
+#ifdef ESP_PLATFORM
+  float f;
+  __asm__ __volatile__("wfr %0, %1" : "=f"(f) : "r"(u));
+  return f;
+#else
+  float f; memcpy(&f, &u, 4); return f;
+#endif
+}
+
+static inline float fast_expf(float x) {
+  if (x > 88.3762626647949f) return 3.40282347e38f;
+  if (x < -87.3365447505531f) return 0.f;
+  float z = x * 1.4426950408889634f;
+  int n = (int)(z + (z >= 0.f ? 0.5f : -0.5f));
+  // r = x - n*ln(2), using a split ln(2) for accuracy
+  float nf = (float)n;
+  float r = x - nf * 0.693145751953125f;
+  r = r - nf * 1.4286068202862268e-06f;
+  // e^r on |r| <= ln(2)/2 (degree 7 Taylor, error < 1e-8)
+  float p = 1.0f / 5040.0f;
+  p = 1.0f / 720.0f + r * p;
+  p = 1.0f / 120.0f + r * p;
+  p = 1.0f / 24.0f + r * p;
+  p = 1.0f / 6.0f + r * p;
+  p = 0.5f + r * p;
+  p = 1.0f + r * p;
+  p = 1.0f + r * p;
+  return p * f32_from_bits((uint32_t)(n + 127) << 23);
+}
+
+static inline float fast_erff(float x) {
+  // Abramowitz & Stegun 7.1.26, max abs error ~1.5e-7
+  float ax = x >= 0.f ? x : -x;
+  float t = 1.f / (1.f + 0.3275911f * ax);
+  float y = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f +
+            t * (-1.453152027f + t * 1.061405429f))));
+  float e = fast_expf(-ax * ax);
+  float r = 1.f - y * e;
+  return x >= 0.f ? r : -r;
+}
+
+static inline void fast_sincosf(float x, float* sin_out, float* cos_out) {
+  const float INV_PIO2 = 0.6366197723675814f;
+  // 12-bit split of pi/2: q*hi and q*lo1 are exact in float for |q| < 512
+  const float PIO2_HI = 1.5703125f;
+  const float PIO2_LO1 = 0.0004837512969970703f;
+  const float PIO2_LO2 = 7.549790126404332e-08f;
+  float z = x * INV_PIO2;
+  int q = (int)(z + (z >= 0.f ? 0.5f : -0.5f));
+  float qf = (float)q;
+  float r = x - qf * PIO2_HI;
+  r = r - qf * PIO2_LO1;
+  r = r - qf * PIO2_LO2;
+  float r2 = r * r;
+  float sp = -1.9515295891e-4f;
+  sp = 8.3321608736e-3f + r2 * sp;
+  sp = -1.6666654611e-1f + r2 * sp;
+  float s = r + r * r2 * sp;
+  float cp = 2.443315711809948e-5f;
+  cp = -1.388731625493765e-3f + r2 * cp;
+  cp = 4.166664568298827e-2f + r2 * cp;
+  cp = -0.5f + r2 * cp;
+  float c = 1.f + r2 * cp;
+  switch (q & 3) {
+    case 0: *sin_out = s; *cos_out = c; break;
+    case 1: *sin_out = c; *cos_out = -s; break;
+    case 2: *sin_out = -s; *cos_out = -c; break;
+    default: *sin_out = -c; *cos_out = s; break;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // GGUF parsing (read-only, mmapped)
 // ---------------------------------------------------------------------------
 struct Tensor {
@@ -504,9 +580,9 @@ static void layernorm_t(float* y, int T, int t, const float* x, const uint8_t* w
 }
 
 static inline float gelu_erf(float x) {
-  return 0.5f * x * (1.f + erff(x * 0.7071067811865475f));
+  return 0.5f * x * (1.f + fast_erff(x * 0.7071067811865475f));
 }
-static inline float silu_f(float x) { return x / (1.f + expf(-x)); }
+static inline float silu_f(float x) { return x / (1.f + fast_expf(-x)); }
 
 static void vec_add(float* dst, const float* a, const float* b, int n) {
   for (int i = 0; i < n; i++) dst[i] = a[i] + b[i];
@@ -522,7 +598,7 @@ static inline void softmax_inplace(float* a, int n) {
   float m = a[0];
   for (int i = 1; i < n; i++) if (a[i] > m) m = a[i];
   float s = 0.f;
-  for (int i = 0; i < n; i++) { a[i] = expf(a[i] - m); s += a[i]; }
+  for (int i = 0; i < n; i++) { a[i] = fast_expf(a[i] - m); s += a[i]; }
   float inv = 1.f / s;
   for (int i = 0; i < n; i++) a[i] *= inv;
 }
@@ -934,7 +1010,7 @@ struct FlowModel {
         float cs[HD / 2], sn[HD / 2];
         for (int i = 0; i < HD / 2; i++) {
           float a = (float)p * invf[i];
-          cs[i] = cosf(a); sn[i] = sinf(a);
+          fast_sincosf(a, &sn[i], &cs[i]);
         }
         float* row = qkv + t * (3 * D);
         for (int h = 0; h < HEADS; h++) {
@@ -1228,10 +1304,10 @@ struct MimiModel {
   }
 
   static void elu_inplace(float* x, int n) {
-    for (int i = 0; i < n; i++) x[i] = x[i] > 0.f ? x[i] : (expf(x[i]) - 1.f);
+    for (int i = 0; i < n; i++) x[i] = x[i] > 0.f ? x[i] : (fast_expf(x[i]) - 1.f);
   }
   static void elu_to(float* dst, const float* src, int n) {
-    for (int i = 0; i < n; i++) dst[i] = src[i] > 0.f ? src[i] : (expf(src[i]) - 1.f);
+    for (int i = 0; i < n; i++) dst[i] = src[i] > 0.f ? src[i] : (fast_expf(src[i]) - 1.f);
   }
 
   // Conv1d with BF16 weights, stride 1, causal streaming (zero padding), optional add-to-y
@@ -1255,7 +1331,7 @@ struct MimiModel {
           float v;
           if (idx < 0) v = (P > 0 && prev) ? prev[i * P + (P + idx)] : 0.f;
           else v = src[idx];
-          if (elu_in) v = v > 0.f ? v : (expf(v) - 1.f);
+          if (elu_in) v = v > 0.f ? v : (fast_expf(v) - 1.f);
           dst[j] = v;
         }
       }
@@ -1329,7 +1405,7 @@ struct MimiModel {
       for (int i = 0; i < inC; i++) {
         for (int j = 0; j < P; j++) {
           float v = x[i * T + (T - P) + j];
-          if (elu_in) v = v > 0.f ? v : (expf(v) - 1.f);
+          if (elu_in) v = v > 0.f ? v : (fast_expf(v) - 1.f);
           prev[i * P + j] = v;
         }
       }
@@ -1519,7 +1595,7 @@ struct MimiModel {
         float cs[MIMI_HD / 2], sn[MIMI_HD / 2];
         for (int i = 0; i < MIMI_HD / 2; i++) {
           float a = (float)p * invf[i];
-          cs[i] = cosf(a); sn[i] = sinf(a);
+          fast_sincosf(a, &sn[i], &cs[i]);
         }
         float* row = tr_qkv + t * (3 * MIMI_D);
         for (int h = 0; h < MIMI_HEADS; h++) {
