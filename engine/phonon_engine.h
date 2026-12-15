@@ -118,9 +118,12 @@ static inline float bf16_val(uint16_t u) {
 }
 static inline float bf16_at(const uint8_t* p) {
 #ifdef ESP_PLATFORM
-  // Move the bf16 bits directly into an FP register (wfr) instead of bouncing
-  // through the stack. Exact same value as bf16_val().
-  uint32_t v = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 24);
+  // GGUF tensor data is 32-byte aligned and rows are bf16, so p is 2-byte
+  // aligned. Load the half directly and move it into an FP register (wfr).
+  // Exact same value as bf16_val(), 3 instructions instead of byte loads+stack.
+  uint32_t v;
+  __asm__ __volatile__("l16ui %0, %1, 0" : "=r"(v) : "r"(p));
+  v <<= 16;
   float f;
   __asm__ __volatile__("wfr %0, %1" : "=f"(f) : "r"(v));
   return f;
@@ -1096,7 +1099,9 @@ struct MimiModel {
   // because the two stages never run at the same time)
   static constexpr int KT_STRIDE = 268;      // >= MIMI_CTX + 16 - 1 = 265
   static constexpr int TR_BASE_FLOATS = 16 * MIMI_D + 384 * 16 + 16 * 3 * MIMI_D + 16 * MIMI_FF; // 20480
-  static constexpr int ARENA_FLOATS = TR_BASE_FLOATS + KT_STRIDE * MIMI_HD; // 37632
+  static constexpr int KV_BUF_FLOATS = KT_STRIDE * MIMI_HD; // 17152
+  static constexpr int UP_FLOATS = 512 * 16; // 8192
+  static constexpr int ARENA_FLOATS = TR_BASE_FLOATS + KV_BUF_FLOATS + UP_FLOATS; // 45824
   float* arena;
   float* tr_x; float* tr_norm_t; float* tr_qkv; float* tr_ff;
   float* kvf; // per-head union window: K transposed [HD][KT_STRIDE] then reused for V [len][HD]
@@ -1187,18 +1192,18 @@ struct MimiModel {
     tr_norm_t = a; a += 384 * 16;               // 6144 (first 2048 also used as tr_att_t)
     tr_qkv    = a; a += 16 * 3 * MIMI_D;        // 6144
     tr_ff     = a; a += 16 * MIMI_FF;           // 6144 (also attention score scratch)
-    kvf       = a; a += KT_STRIDE * MIMI_HD;    // 17152
-    // conv scratch overlay (same memory, used only after the transformer stage)
+    kvf       = a; a += KV_BUF_FLOATS;          // 17152
+    up        = a; a += UP_FLOATS;               // 8192 (persistent)
+    // conv scratch overlay (same memory as transformer scratch, used after it)
     wb = arena;                                  // 24576
     xw = arena + 24576;                          // 2304
     wf = arena + 24576 + 2304;                   // 512
-    up = alloc_f(512 * 16);
     P = alloc_f(65536);
     Q = alloc_f(32768);
     R = alloc_f(32768);
     if (!prev_init || !prev_res1a || !prev_res2a || !prev_res3a || !prev_final ||
         !part_up || !part_c1 || !part_c2 || !part_c3 ||
-        !arena || !up || !P || !Q || !R) return false;
+        !arena || !P || !Q || !R) return false;
     for (int i = 0; i < 32; i++) invf[i] = 1.f / powf(10000.f, (float)i / 32.f);
     reset();
     return true;
@@ -1210,7 +1215,8 @@ struct MimiModel {
     fr(prev_init); fr(prev_res1a); fr(prev_res2a); fr(prev_res3a); fr(prev_final);
     fr(part_up); fr(part_c1); fr(part_c2); fr(part_c3);
     fr(arena); arena = nullptr;
-    fr(up); fr(P); fr(Q); fr(R);
+    up = nullptr;
+    fr(P); fr(Q); fr(R);
   }
 
   void reset() {
@@ -1263,52 +1269,49 @@ struct MimiModel {
         float* yrow = y + o * T + t0;
         int tt = 0;
         if (K == 1) {
-          // 4 output samples in parallel: 4 independent FMA chains, shared weights
-          for (; tt + 4 <= tb; tt += 4) {
+          // 8 output samples in parallel: 8 independent FMA chains hide latency,
+          // weights and x window values are shared across the 8 outputs.
+          for (; tt + 8 <= tb; tt += 8) {
             float a0 = bv + (add ? yrow[tt + 0] : 0.f);
             float a1 = bv + (add ? yrow[tt + 1] : 0.f);
             float a2 = bv + (add ? yrow[tt + 2] : 0.f);
             float a3 = bv + (add ? yrow[tt + 3] : 0.f);
+            float a4 = bv + (add ? yrow[tt + 4] : 0.f);
+            float a5 = bv + (add ? yrow[tt + 5] : 0.f);
+            float a6 = bv + (add ? yrow[tt + 6] : 0.f);
+            float a7 = bv + (add ? yrow[tt + 7] : 0.f);
             for (int i = 0; i < inC; i++) {
               float wv = wf[i];
               const float* xr = xw + i * wlen + tt;
               a0 += xr[0] * wv; a1 += xr[1] * wv; a2 += xr[2] * wv; a3 += xr[3] * wv;
+              a4 += xr[4] * wv; a5 += xr[5] * wv; a6 += xr[6] * wv; a7 += xr[7] * wv;
             }
             yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
+            yrow[tt + 4] = a4; yrow[tt + 5] = a5; yrow[tt + 6] = a6; yrow[tt + 7] = a7;
           }
         } else if (K == 3) {
-          for (; tt + 4 <= tb; tt += 4) {
+          for (; tt + 8 <= tb; tt += 8) {
             float a0 = bv + (add ? yrow[tt + 0] : 0.f);
             float a1 = bv + (add ? yrow[tt + 1] : 0.f);
             float a2 = bv + (add ? yrow[tt + 2] : 0.f);
             float a3 = bv + (add ? yrow[tt + 3] : 0.f);
+            float a4 = bv + (add ? yrow[tt + 4] : 0.f);
+            float a5 = bv + (add ? yrow[tt + 5] : 0.f);
+            float a6 = bv + (add ? yrow[tt + 6] : 0.f);
+            float a7 = bv + (add ? yrow[tt + 7] : 0.f);
             for (int i = 0; i < inC; i++) {
               const float* xr = xw + i * wlen + tt;
               const float* wr = wf + i * 3;
               float w0 = wr[0], w1 = wr[1], w2 = wr[2];
-              a0 += xr[0] * w0; a0 += xr[1] * w1; a0 += xr[2] * w2;
-              a1 += xr[1] * w0; a1 += xr[2] * w1; a1 += xr[3] * w2;
-              a2 += xr[2] * w0; a2 += xr[3] * w1; a2 += xr[4] * w2;
-              a3 += xr[3] * w0; a3 += xr[4] * w1; a3 += xr[5] * w2;
+              a0 += xr[0] * w0; a1 += xr[1] * w0; a2 += xr[2] * w0; a3 += xr[3] * w0;
+              a4 += xr[4] * w0; a5 += xr[5] * w0; a6 += xr[6] * w0; a7 += xr[7] * w0;
+              a0 += xr[1] * w1; a1 += xr[2] * w1; a2 += xr[3] * w1; a3 += xr[4] * w1;
+              a4 += xr[5] * w1; a5 += xr[6] * w1; a6 += xr[7] * w1; a7 += xr[8] * w1;
+              a0 += xr[2] * w2; a1 += xr[3] * w2; a2 += xr[4] * w2; a3 += xr[5] * w2;
+              a4 += xr[6] * w2; a5 += xr[7] * w2; a6 += xr[8] * w2; a7 += xr[9] * w2;
             }
             yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
-          }
-        } else {
-          for (; tt + 4 <= tb; tt += 4) {
-            float a0 = bv + (add ? yrow[tt + 0] : 0.f);
-            float a1 = bv + (add ? yrow[tt + 1] : 0.f);
-            float a2 = bv + (add ? yrow[tt + 2] : 0.f);
-            float a3 = bv + (add ? yrow[tt + 3] : 0.f);
-            for (int i = 0; i < inC; i++) {
-              const float* xr = xw + i * wlen + tt;
-              const float* wr = wf + i * K;
-              for (int kk = 0; kk < K; kk++) {
-                float wv = wr[kk];
-                a0 += xr[0 + kk] * wv; a1 += xr[1 + kk] * wv;
-                a2 += xr[2 + kk] * wv; a3 += xr[3 + kk] * wv;
-              }
-            }
-            yrow[tt + 0] = a0; yrow[tt + 1] = a1; yrow[tt + 2] = a2; yrow[tt + 3] = a3;
+            yrow[tt + 4] = a4; yrow[tt + 5] = a5; yrow[tt + 6] = a6; yrow[tt + 7] = a7;
           }
         }
         for (; tt < tb; tt++) {
