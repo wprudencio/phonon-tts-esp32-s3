@@ -17,3 +17,9 @@ engine/host_main
 *.dSYM/
 
 engine/host_long
+
+# model weights are not redistributed (CC BY-NC 4.0, gated)
+*.gguf
+*.safetensors
+model/
+models/
