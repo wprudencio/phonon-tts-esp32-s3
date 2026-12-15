@@ -58,26 +58,24 @@ static volatile uint32_t g_par_done = 0;
 static ParRangeFn g_par_fn = nullptr;
 static void* g_par_ctx = nullptr;
 static int g_par_b0 = 0, g_par_b1 = 0;
+static TaskHandle_t g_par_task = nullptr;
 static bool g_par_started = false;
 static bool g_par_ok = false;
 
 static void phonon_par_worker(void*) {
-  uint32_t seen = 0;
   for (;;) {
+    // Sleep (blocked on notification) while idle so the idle task runs and
+    // the task watchdog stays happy.
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    __sync_synchronize();
+    ParRangeFn fn = g_par_fn;
+    void* ctx = g_par_ctx;
+    int b0 = g_par_b0, b1 = g_par_b1;
     uint32_t s = g_par_seq;
-    if (s != seen) {
-      seen = s;
-      __sync_synchronize();
-      ParRangeFn fn = g_par_fn;
-      void* ctx = g_par_ctx;
-      int b0 = g_par_b0, b1 = g_par_b1;
-      __sync_synchronize();
-      fn(ctx, b0, b1);
-      __sync_synchronize();
-      g_par_done = s;
-    } else {
-      __asm__ __volatile__("nop");
-    }
+    __sync_synchronize();
+    fn(ctx, b0, b1);
+    __sync_synchronize();
+    g_par_done = s;
   }
 }
 
@@ -86,7 +84,7 @@ static void parallel_start() {
   g_par_started = true;
   int other = 1 - (int)xPortGetCoreID();
   BaseType_t ok = xTaskCreatePinnedToCore(phonon_par_worker, "phonon_par", 8192,
-                                          nullptr, 1, nullptr, other);
+                                          nullptr, 1, &g_par_task, other);
   g_par_ok = (ok == pdPASS);
   if (!g_par_ok) printf("[phonon] worker task create failed, single-core fallback\n");
 }
@@ -99,6 +97,8 @@ static inline void run_parallel_range(int begin, int end, ParRangeFn fn, void* c
   __sync_synchronize();
   uint32_t s = g_par_seq + 1;
   g_par_seq = s;
+  __sync_synchronize();
+  xTaskNotifyGive(g_par_task);
   fn(ctx, begin, mid);
   while (g_par_done != s) { __asm__ __volatile__("nop"); }
   __sync_synchronize();
