@@ -21,7 +21,7 @@ void phonon_trace(const char* fmt, ...) {
 #endif
 
 static constexpr uint32_t kModelSize = 11505152;
-static constexpr int kMaxFrames = 14;
+static constexpr int kMaxFrames = 0; // unused, frame budget from tokens
 
 extern "C" void app_main(void) {
   vTaskDelay(pdMS_TO_TICKS(500));
@@ -39,7 +39,7 @@ extern "C" void app_main(void) {
   static Tokenizer tok;
   if (!tok.load(kTokenizerData, kTokenizerDataSize)) { printf("tok fail\n"); return; }
   int32_t toks[64];
-  int nt = tok.encode("Hello from Phonon.", toks, 64);
+  int nt = tok.encode("I finished the work! Go ahead!", toks, 64);
   printf("tokens(%d):", nt); for (int i=0;i<nt;i++) printf(" %d", (int)toks[i]); printf("\n");
   FlowModel* fm = (FlowModel*)PHONON_MALLOC(sizeof(FlowModel));
   MimiModel* mm = (MimiModel*)PHONON_MALLOC(sizeof(MimiModel));
@@ -55,8 +55,16 @@ extern "C" void app_main(void) {
   printf("prefill %lld ms, t_out=[%.5f %.5f %.5f %.5f]\n",
          (long long)((esp_timer_get_time()-t0)/1000), t_out[0], t_out[1], t_out[2], t_out[3]);
   uint64_t rng = 12345;
-  if (kMaxFrames > 0) printf("PCM_START\n");
-  for (int f = 0; f < kMaxFrames; f++) {
+  int frame_budget = (int)ceilf(((float)nt / 3.f + 2.f) * 12.5f);
+  int frames_after_eos = 1; // 6 words
+  int countdown = -1;
+  static int16_t* pcm_store = (int16_t*)heap_caps_malloc(256 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!pcm_store) { printf("pcm_store alloc fail\n"); return; }
+  printf("PCM_START\n");
+  fflush(stdout);
+  int emitted = 0;
+  int stored = 0;
+  for (int f = 0; f < frame_budget; f++) {
     int64_t tf = esp_timer_get_time();
     float lat[LDIM];
     fm->step(f == 0 ? nullptr : latent, f == 0 ? t_out : nullptr, t_out, lat, &eos, 0.f, &rng);
@@ -70,17 +78,40 @@ extern "C" void app_main(void) {
     static int16_t pcm16[FRAME_SAMPLES];
     for (int i = 0; i < FRAME_SAMPLES; i++) {
       float v = frame[i];
-      int gi = f * FRAME_SAMPLES + i;
+      int gi = emitted * FRAME_SAMPLES + i;
       if (gi < 480) { float tt = (float)gi / 480.f; v *= 0.5f - 0.5f * cosf(3.14159265f * tt); }
       if (v > 1.f) v = 1.f;
       if (v < -1.f) v = -1.f;
       pcm16[i] = (int16_t)(v * 32767.f);
     }
-    printf("HEX %d ", f);
-    for (int i = 0; i < FRAME_SAMPLES; i++) printf("%04x", (uint16_t)pcm16[i]);
-    printf("\n");
-    fflush(stdout);
+    if (stored + FRAME_SAMPLES <= 131072) {
+      memcpy(pcm_store + stored, pcm16, FRAME_SAMPLES * 2);
+      stored += FRAME_SAMPLES;
+    }
+    emitted++;
+    bool is_eos = eos > 4.0f;
+    bool stop;
+    if (is_eos && countdown < 0) countdown = frames_after_eos;
+    if (countdown < 0) stop = false;
+    else if (countdown == 0) stop = true;
+    else { countdown--; stop = false; }
+    if (stop) break;
   }
-  if (kMaxFrames > 0) printf("PCM_DONE\n");
+  printf("PCM_DONE samples=%d\n", stored);
+  fflush(stdout);
+  {
+    const esp_partition_t* pp = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x41, "pcm");
+    if (pp) {
+      uint32_t hdr[2] = {0x50434D31u, (uint32_t)stored};
+      size_t total = 8 + (size_t)stored * 2;
+      size_t erase_len = (total + 4095) & ~(size_t)4095;
+      esp_err_t e1 = esp_partition_erase_range(pp, 0, erase_len);
+      esp_err_t e2 = esp_partition_write(pp, 0, hdr, 8);
+      esp_err_t e3 = esp_partition_write(pp, 8, pcm_store, (size_t)stored * 2);
+      printf("PCM_STORED samples=%d part=0x%lx errs=%d,%d,%d\n", stored, (unsigned long)pp->address, (int)e1, (int)e2, (int)e3);
+    } else {
+      printf("pcm partition not found\n");
+    }
+  }
   printf("done\n");
 }

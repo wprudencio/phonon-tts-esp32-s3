@@ -15,3 +15,5 @@ engine/host_main
 # OS
 .DS_Store
 *.dSYM/
+
+engine/host_long
