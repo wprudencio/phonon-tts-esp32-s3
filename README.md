@@ -1,4 +1,4 @@
-# 🎙️ Phonon 4.5M on ESP32-S3
+# 🎙️ Phonon 4.5M TTS on ESP32-S3
 
 A C++ port of [Phonon 4.5M](https://huggingface.co/gradium/phonon-4.5m-en-9voices) text-to-speech running offline on an ESP32-S3.
 
@@ -13,18 +13,18 @@ A C++ port of [Phonon 4.5M](https://huggingface.co/gradium/phonon-4.5m-en-9voice
 
 ## 🎧 Preview
 
-All WAVs are 24 kHz mono 16-bit. Play one:
+All WAVs are 24 kHz mono 16-bit — click ▶️ or play locally:
 
 ```sh
 afplay esp32_i_finished_the_work_go_ahead.wav
 ```
 
-| 🗣️ Text | 📄 File | ⏱️ Audio | 🔌 On ESP32-S3 |
+| 🗣️ Text | ▶️ Play | ⏱️ Audio | 🔌 On ESP32-S3 |
 |---|---|---:|---:|
-| Hello from Phonon. | `esp32_output.wav` | 1.12 s | ~106 s |
-| I finished the work | `esp32_i_finished_the_work.wav` | 1.76 s | ~171 s |
-| I finished the work! Go ahead! | `esp32_i_finished_the_work_go_ahead.wav` | 2.08 s | ~210 s |
-| Full blog-post text (228 words) | `long_text_output.wav` (host) | 91.76 s | est. 1.5–2.5 h 🐌 |
+| Hello from Phonon. | [▶️ Play](esp32_output.wav) | 1.12 s | ~106 s |
+| I finished the work | [▶️ Play](esp32_i_finished_the_work.wav) | 1.76 s | ~171 s |
+| I finished the work! Go ahead! | [▶️ Play](esp32_i_finished_the_work_go_ahead.wav) | 2.08 s | ~210 s |
+| Full blog-post text (228 words) | [▶️ Play](long_text_output.wav) | 91.76 s | est. 1.5–2.5 h 🐌 |
 
 💻 Host C++ engine generated the 91.76 s long text in ~85 s. Gradium's Rust reference runtime (`long_text_reference.wav`) did it in ~10.5 s.
 
