@@ -1,0 +1,1351 @@
+// Phonon 4.5M (gradium/phonon-4.5m-en-9voices) inference engine, fixed architecture.
+// Designed to run both on a host (for validation) and on ESP32-S3 with the GGUF mapped from flash.
+#pragma once
+#if defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wmisleading-indentation"
+#endif
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifdef ESP_PLATFORM
+#include <esp_heap_caps.h>
+#define PHONON_MALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+#define PHONON_MALLOC_INTERNAL(n) heap_caps_malloc((n), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define PHONON_FREE(p) heap_caps_free(p)
+#else
+#define PHONON_MALLOC(n) malloc(n)
+#define PHONON_MALLOC_INTERNAL(n) malloc(n)
+#define PHONON_FREE(p) free(p)
+#endif
+
+namespace phonon {
+#ifdef PHONON_PROFILE
+#ifdef ESP_PLATFORM
+#include <esp_timer.h>
+#endif
+static int64_t g_prof_t0 = 0;
+static inline void prof_mark(const char* name) {
+  int64_t now = esp_timer_get_time();
+  printf("[prof] %-16s %.1f ms\n", name, (now - g_prof_t0) / 1000.0);
+  g_prof_t0 = now;
+}
+#else
+#define prof_mark(x) ((void)0)
+#endif
+
+#ifdef PHONON_DEBUG
+extern void phonon_trace(const char* fmt, ...);
+#define PTR(...) phonon_trace(__VA_ARGS__)
+#else
+#define PTR(...) ((void)0)
+#endif
+
+// ---------------------------------------------------------------------------
+// Model constants (inferred from tensor shapes + phonon-31m config family)
+// ---------------------------------------------------------------------------
+static constexpr int D = 256;          // flow LM d_model
+static constexpr int NL = 6;           // flow LM layers
+static constexpr int HEADS = 4;        // flow LM heads
+static constexpr int HD = 64;          // head dim
+static constexpr int FF = 480;         // flow LM ffn width
+static constexpr int LDIM = 32;        // latent dim
+static constexpr int MAX_SEQ = 256;    // flow LM KV cache positions
+
+static constexpr int FLOW_DIM = 192;
+static constexpr int FLOW_DEPTH = 4;
+static constexpr int FLOW_STEPS = 1;
+
+static constexpr int MIMI_D = 128;
+static constexpr int MIMI_NL = 12;
+static constexpr int MIMI_HEADS = 2;
+static constexpr int MIMI_HD = 64;
+static constexpr int MIMI_FF = 384;
+static constexpr int MIMI_CTX = 250;
+static constexpr int MIMI_CAP = 272;
+static constexpr int UPSAMPLE = 16;
+static constexpr int FRAME_SAMPLES = 1920;
+static constexpr int SAMPLE_RATE = 24000;
+
+static constexpr int VOCAB = 4001;
+static constexpr int TOK_DIM = 64;
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+static inline float f16_to_f32(uint16_t h) {
+  uint32_t sign = (h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t mant = h & 0x3ffu;
+  uint32_t u;
+  if (exp == 0) {
+    if (mant == 0) u = sign;
+    else {
+      // subnormal
+      float f = ldexpf((float)mant, -24);
+      return sign ? -f : f;
+    }
+  } else if (exp == 31) {
+    u = sign | 0x7f800000u | (mant << 13);
+  } else {
+    u = sign | ((exp + 112) << 23) | (mant << 13);
+  }
+  float f; memcpy(&f, &u, 4); return f;
+}
+
+static inline uint16_t f32_to_f16(float f) {
+  uint32_t u; memcpy(&u, &f, 4);
+  uint32_t sign = (u >> 16) & 0x8000u;
+  int32_t exp = ((u >> 23) & 0xff) - 127 + 15;
+  uint32_t mant = u & 0x7fffffu;
+  if (((u >> 23) & 0xff) == 0xff) return (uint16_t)(sign | 0x7c00u | (mant ? 0x200 : 0));
+  if (exp <= 0) {
+    if (exp < -10) return (uint16_t)sign;
+    mant |= 0x800000u;
+    uint32_t shift = 14 - exp;
+    return (uint16_t)(sign | (mant >> shift));
+  }
+  if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+  return (uint16_t)(sign | (exp << 10) | (mant >> 13));
+}
+
+static inline float bf16_val(uint16_t u) {
+  uint32_t v = ((uint32_t)u) << 16;
+  float f; memcpy(&f, &v, 4); return f;
+}
+static inline float bf16_at(const uint8_t* p) {
+  uint16_t u = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+  return bf16_val(u);
+}
+static inline void bf16_to_vec(float* dst, const uint8_t* src, int n) {
+  for (int i = 0; i < n; i++) dst[i] = bf16_at(src + 2 * i);
+}
+
+// ---------------------------------------------------------------------------
+// GGUF parsing (read-only, mmapped)
+// ---------------------------------------------------------------------------
+struct Tensor {
+  const uint8_t* data;   // pointer to tensor data
+  uint32_t type;         // 8 = q8_0, 30 = bf16
+  uint32_t ndims;
+  uint64_t dims[4];      // GGUF order: dims[0] is innermost/fastest
+};
+
+struct Gguf {
+  const uint8_t* base = nullptr;
+  size_t size = 0;
+  uint64_t data_off = 0;
+  int nt = 0;
+  Tensor* tensors = nullptr;
+  const char** names = nullptr;
+  uint32_t* name_lens = nullptr;
+};
+
+static inline uint16_t rd16(const uint8_t* p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static inline uint32_t rd32(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t rd64(const uint8_t* p) {
+  return (uint64_t)rd32(p) | ((uint64_t)rd32(p + 4) << 32);
+}
+
+// Skip a GGUF metadata value of the given type.
+static bool gguf_skip_val(const uint8_t* b, size_t sz, size_t& p, uint32_t t) {
+  auto need = [&](size_t n) { if (p + n > sz) return false; return true; };
+  switch (t) {
+    case 0: case 1: case 7: return need(1) && ((p += 1), true);
+    case 2: case 3: return need(2) && ((p += 2), true);
+    case 4: case 5: case 6: return need(4) && ((p += 4), true);
+    case 10: case 11: case 12: return need(8) && ((p += 8), true);
+    case 8: { if (!need(8)) return false; uint64_t l = rd64(b + p); p += 8; if (l > sz - p) return false; p += (size_t)l; return true; }
+    case 9: {
+      if (!need(12)) return false; uint32_t et = rd32(b + p); uint64_t n = rd64(b + p + 4); p += 12;
+      for (uint64_t i = 0; i < n; i++) if (!gguf_skip_val(b, sz, p, et)) return false;
+      return true;
+    }
+    default: return false;
+  }
+}
+
+static bool gguf_parse(Gguf& g, const uint8_t* data, size_t size, int max_tensors = 320) {
+  if (size < 24 || memcmp(data, "GGUF", 4) != 0) return false;
+  uint32_t ver = rd32(data + 4);
+  if (ver != 3) return false;
+  g.base = data; g.size = size;
+  uint64_t nt = rd64(data + 8);
+  uint64_t nkv = rd64(data + 16);
+  size_t p = 24;
+  // metadata
+  for (uint64_t i = 0; i < nkv; i++) {
+    if (p + 8 > size) return false;
+    uint64_t kl = rd64(data + p); p += 8;
+    if (kl > size - p) return false; p += (size_t)kl;
+    if (p + 4 > size) return false; uint32_t t = rd32(data + p); p += 4;
+    if (!gguf_skip_val(data, size, p, t)) return false;
+  }
+  if (nt > (uint64_t)max_tensors) return false;
+  g.nt = (int)nt;
+  g.tensors = (Tensor*)PHONON_MALLOC(sizeof(Tensor) * g.nt);
+  g.names = (const char**)PHONON_MALLOC(sizeof(const char*) * g.nt);
+  g.name_lens = (uint32_t*)PHONON_MALLOC(sizeof(uint32_t) * g.nt);
+  if (!g.tensors || !g.names || !g.name_lens) return false;
+  // first pass: read names/dims/type/offset
+  uint64_t* offsets = (uint64_t*)PHONON_MALLOC(sizeof(uint64_t) * g.nt);
+  if (!offsets) return false;
+  for (int i = 0; i < g.nt; i++) {
+    if (p + 8 > size) { PHONON_FREE(offsets); return false; }
+    uint64_t nl = rd64(data + p); p += 8;
+    if (nl > size - p) { PHONON_FREE(offsets); return false; }
+    g.names[i] = (const char*)(data + p); g.name_lens[i] = (uint32_t)nl; p += (size_t)nl;
+    if (p + 4 > size) { PHONON_FREE(offsets); return false; }
+    uint32_t nd = rd32(data + p); p += 4;
+    if (nd > 4) { PHONON_FREE(offsets); return false; }
+    g.tensors[i].ndims = nd;
+    for (uint32_t d = 0; d < nd; d++) { g.tensors[i].dims[d] = rd64(data + p); p += 8; }
+    if (p + 12 > size) { PHONON_FREE(offsets); return false; }
+    g.tensors[i].type = rd32(data + p); p += 4;
+    offsets[i] = rd64(data + p); p += 8;
+  }
+  g.data_off = (p + 31) & ~(size_t)31;
+  for (int i = 0; i < g.nt; i++) {
+    uint64_t o = g.data_off + offsets[i];
+    if (o > size) { PHONON_FREE(offsets); return false; }
+    g.tensors[i].data = data + o;
+  }
+  PHONON_FREE(offsets);
+  return true;
+}
+
+static void gguf_free(Gguf& g) {
+  if (g.tensors) PHONON_FREE(g.tensors);
+  if (g.names) PHONON_FREE(g.names);
+  if (g.name_lens) PHONON_FREE(g.name_lens);
+  g = Gguf();
+}
+
+static int gguf_find(const Gguf& g, const char* name) {
+  size_t nl = strlen(name);
+  for (int i = 0; i < g.nt; i++) {
+    if (g.name_lens[i] == nl && memcmp(g.names[i], name, nl) == 0) return i;
+  }
+  return -1;
+}
+static const Tensor* gguf_t(const Gguf& g, const char* name) {
+  int i = gguf_find(g, name);
+  return i < 0 ? nullptr : &g.tensors[i];
+}
+
+// ---------------------------------------------------------------------------
+// basic kernels
+// ---------------------------------------------------------------------------
+static void linear_bf16(float* y, const uint8_t* w, const uint8_t* bias,
+                        const float* x, int in, int out) {
+  for (int o = 0; o < out; o++) {
+    const uint8_t* row = w + (size_t)o * in * 2;
+    float acc = 0.f;
+    for (int i = 0; i < in; i++) acc += bf16_at(row + 2 * i) * x[i];
+    if (bias) acc += bf16_at(bias + 2 * o);
+    y[o] = acc;
+  }
+}
+
+// q8_0: blocks of 34 bytes (f16 scale + 32 int8), row length in must be multiple of 32.
+static void linear_q8(float* y, const uint8_t* w, const float* x, int in, int out) {
+  int nb = in / 32;
+  for (int o = 0; o < out; o++) {
+    const uint8_t* row = w + (size_t)o * nb * 34;
+    float acc = 0.f;
+    for (int b = 0; b < nb; b++) {
+      const uint8_t* blk = row + b * 34;
+      float d = f16_to_f32(rd16(blk));
+      const int8_t* q = (const int8_t*)(blk + 2);
+      const float* xb = x + b * 32;
+      float dot = 0.f;
+      for (int j = 0; j < 32; j++) dot += (float)q[j] * xb[j];
+      acc += d * dot;
+    }
+    y[o] = acc;
+  }
+}
+
+
+// Batched BF16 linear: x [T][in] -> y [T][out]. Reads each weight once for all T tokens
+// (critical on ESP32 where weights stream from flash).
+static void linear_bf16_batch(float* y, const uint8_t* w, const uint8_t* bias,
+                              const float* x, int in, int out, int T) {
+  for (int o = 0; o < out; o++) {
+    const uint8_t* row = w + (size_t)o * in * 2;
+    float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+    float acc[32];
+    for (int t = 0; t < T; t++) acc[t] = bv;
+    for (int i = 0; i < in; i++) {
+      float wv = bf16_at(row + 2 * i);
+      for (int t = 0; t < T; t++) acc[t] += wv * x[t * in + i];
+    }
+    for (int t = 0; t < T; t++) y[t * out + o] = acc[t];
+  }
+}
+
+// Specialized batch-16 BF16 linear: x [16][in] -> y [16][out], weights read once, accumulators
+// explicit so the compiler keeps them in FPU registers instead of spilling an indexed array.
+static void linear_bf16_batch16(float* y, const uint8_t* w, const uint8_t* bias,
+                                const float* x, int in, int out) {
+  for (int o = 0; o < out; o++) {
+    const uint8_t* row = w + (size_t)o * in * 2;
+    float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+    float a0=bv,a1=bv,a2=bv,a3=bv,a4=bv,a5=bv,a6=bv,a7=bv;
+    float a8=bv,a9=bv,a10=bv,a11=bv,a12=bv,a13=bv,a14=bv,a15=bv;
+    for (int i = 0; i < in; i++) {
+      float wv = bf16_at(row + 2 * i);
+      const float* xi = x + i;
+      a0  += wv * xi[0*in];  a1  += wv * xi[1*in];  a2  += wv * xi[2*in];  a3  += wv * xi[3*in];
+      a4  += wv * xi[4*in];  a5  += wv * xi[5*in];  a6  += wv * xi[6*in];  a7  += wv * xi[7*in];
+      a8  += wv * xi[8*in];  a9  += wv * xi[9*in];  a10 += wv * xi[10*in]; a11 += wv * xi[11*in];
+      a12 += wv * xi[12*in]; a13 += wv * xi[13*in]; a14 += wv * xi[14*in]; a15 += wv * xi[15*in];
+    }
+    y[0*out+o]=a0; y[1*out+o]=a1; y[2*out+o]=a2; y[3*out+o]=a3;
+    y[4*out+o]=a4; y[5*out+o]=a5; y[6*out+o]=a6; y[7*out+o]=a7;
+    y[8*out+o]=a8; y[9*out+o]=a9; y[10*out+o]=a10; y[11*out+o]=a11;
+    y[12*out+o]=a12; y[13*out+o]=a13; y[14*out+o]=a14; y[15*out+o]=a15;
+  }
+}
+
+static void layernorm(float* y, const float* x, const uint8_t* w, const uint8_t* b,
+                      int n, float eps) {
+  float mean = 0.f;
+  for (int i = 0; i < n; i++) mean += x[i];
+  mean /= (float)n;
+  float var = 0.f;
+  for (int i = 0; i < n; i++) { float d = x[i] - mean; var += d * d; }
+  float inv = 1.f / sqrtf(var / (float)n + eps);
+  for (int i = 0; i < n; i++) {
+    float g = w ? bf16_at(w + 2 * i) : 1.f;
+    float bb = b ? bf16_at(b + 2 * i) : 0.f;
+    y[i] = (x[i] - mean) * inv * g + bb;
+  }
+}
+
+static inline float gelu_erf(float x) {
+  return 0.5f * x * (1.f + erff(x * 0.7071067811865475f));
+}
+static inline float silu_f(float x) { return x / (1.f + expf(-x)); }
+
+static void vec_add(float* dst, const float* a, const float* b, int n) {
+  for (int i = 0; i < n; i++) dst[i] = a[i] + b[i];
+}
+
+static inline float dot_f32(const float* a, const float* b, int n) {
+  float s = 0.f;
+  for (int i = 0; i < n; i++) s += a[i] * b[i];
+  return s;
+}
+
+static inline void softmax_inplace(float* a, int n) {
+  float m = a[0];
+  for (int i = 1; i < n; i++) if (a[i] > m) m = a[i];
+  float s = 0.f;
+  for (int i = 0; i < n; i++) { a[i] = expf(a[i] - m); s += a[i]; }
+  float inv = 1.f / s;
+  for (int i = 0; i < n; i++) a[i] *= inv;
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer (Unigram, pieces loaded from tokenizer.bin)
+// ---------------------------------------------------------------------------
+struct TokEntry { uint32_t off; uint16_t len; float score; };
+struct Tokenizer {
+  const uint8_t* blob = nullptr;
+  uint32_t n = 0, maxlen = 0;
+  TokEntry* entries = nullptr;
+  uint8_t* strings = nullptr;
+  // open addressing hash
+  int hcap = 0;
+  int32_t* htab = nullptr; // index into entries or -1
+  int byte_tok[256];
+
+  static uint32_t hash_bytes(const uint8_t* s, int len) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < len; i++) { h ^= s[i]; h *= 16777619u; }
+    return h;
+  }
+  bool load(const uint8_t* data, size_t size) {
+    if (size < 12) return false;
+    blob = data;
+    n = rd32(data); uint32_t pad = rd32(data + 4); (void)pad;
+    size_t p = 8;
+    entries = (TokEntry*)PHONON_MALLOC(sizeof(TokEntry) * n);
+    // strings arena: upper bound size
+    strings = (uint8_t*)PHONON_MALLOC(size);
+    if (!entries || !strings) return false;
+    size_t sp = 0; maxlen = 0;
+    for (uint32_t i = 0; i < n; i++) {
+      if (p + 4 > size) return false;
+      uint32_t l = rd32(data + p); p += 4;
+      if (l > size - p || p + l + 4 > size) return false;
+      entries[i].off = (uint32_t)sp; entries[i].len = (uint16_t)l;
+      memcpy(strings + sp, data + p, l); sp += l; p += l;
+      float sc; memcpy(&sc, data + p, 4); p += 4;
+      entries[i].score = sc;
+      if (l > maxlen) maxlen = l;
+    }
+    hcap = 1; while (hcap < (int)n * 2) hcap <<= 1;
+    htab = (int32_t*)PHONON_MALLOC(sizeof(int32_t) * hcap);
+    if (!htab) return false;
+    for (int i = 0; i < hcap; i++) htab[i] = -1;
+    for (uint32_t i = 0; i < n; i++) {
+      int len = entries[i].len;
+      const uint8_t* s = strings + entries[i].off;
+      // skip byte fallback tokens and special control tokens for normal encoding
+      if (len >= 6 && s[0] == '<' && s[1] == '0' && s[2] == 'x') continue;
+      uint32_t h = hash_bytes(s, len) & (hcap - 1);
+      while (htab[h] != -1) h = (h + 1) & (hcap - 1);
+      htab[h] = (int32_t)i;
+    }
+    for (int b = 0; b < 256; b++) {
+      byte_tok[b] = 0;
+      char nm[8]; snprintf(nm, sizeof(nm), "<0x%02X>", b);
+      for (uint32_t i = 0; i < n; i++) {
+        if (entries[i].len == 6 && memcmp(strings + entries[i].off, nm, 6) == 0) { byte_tok[b] = (int)i; break; }
+      }
+    }
+    return true;
+  }
+  void free_all() {
+    if (entries) { PHONON_FREE(entries); entries = nullptr; }
+    if (strings) { PHONON_FREE(strings); strings = nullptr; }
+    if (htab) { PHONON_FREE(htab); htab = nullptr; }
+  }
+  int lookup(const uint8_t* s, int len) const {
+    uint32_t h = hash_bytes(s, len) & (hcap - 1);
+    while (htab[h] != -1) {
+      int idx = htab[h];
+      if (entries[idx].len == len && memcmp(strings + entries[idx].off, s, len) == 0) return idx;
+      h = (h + 1) & (hcap - 1);
+    }
+    return -1;
+  }
+  // Returns number of ids written, or -1.
+  int encode(const char* text, int32_t* out, int max_out) const {
+    // Minimal normalization: collapse whitespace, replace spaces with U+2581 (▁ = E2 96 81).
+    uint8_t buf[1024];
+    int bl = 0;
+    const uint8_t* t = (const uint8_t*)text;
+    int tl = (int)strlen(text);
+    // skip leading spaces
+    int i = 0;
+    while (i < tl && (t[i] == ' ' || t[i] == '\n' || t[i] == '\t')) i++;
+    buf[bl++] = 0xE2; buf[bl++] = 0x96; buf[bl++] = 0x81; // prepend ▁
+    bool last_space = true;
+    for (; i < tl && bl < (int)sizeof(buf) - 4; i++) {
+      uint8_t c = t[i];
+      if (c == ' ' || c == '\n' || c == '\t') {
+        if (last_space) continue;
+        buf[bl++] = 0xE2; buf[bl++] = 0x96; buf[bl++] = 0x81;
+        last_space = true;
+      } else {
+        buf[bl++] = c; last_space = false;
+      }
+    }
+    while (bl > 3 && buf[bl-1] == 0x81 && buf[bl-2] == 0x96 && buf[bl-3] == 0xE2) bl -= 3;
+    // Viterbi over bytes
+    float* dp = (float*)PHONON_MALLOC(sizeof(float) * (bl + 1));
+    int* prev = (int*)PHONON_MALLOC(sizeof(int) * (bl + 1));
+    int* tokid = (int*)PHONON_MALLOC(sizeof(int) * (bl + 1));
+    if (!dp || !prev || !tokid) { if (dp) PHONON_FREE(dp); if (prev) PHONON_FREE(prev); if (tokid) PHONON_FREE(tokid); return -1; }
+    for (int k = 0; k <= bl; k++) { dp[k] = -1e30f; prev[k] = -1; tokid[k] = -1; }
+    dp[0] = 0.f;
+    for (int s = 0; s < bl; s++) {
+      if (dp[s] <= -1e29f) continue;
+      int maxl = bl - s; if (maxl > (int)maxlen) maxl = maxlen;
+      for (int l = 1; l <= maxl; l++) {
+        int idx = lookup(buf + s, l);
+        if (idx >= 0) {
+          float sc = dp[s] + entries[idx].score;
+          if (sc > dp[s + l]) { dp[s + l] = sc; prev[s + l] = s; tokid[s + l] = idx; }
+        }
+      }
+      // byte fallback single byte TODO: only if no segmentation possible
+    }
+    // If no path, fall back to byte tokens.
+    int count = 0;
+    if (dp[bl] <= -1e29f) {
+      for (int k = 0; k < bl && count < max_out; k++) out[count++] = byte_tok[buf[k]];
+      PHONON_FREE(dp); PHONON_FREE(prev); PHONON_FREE(tokid);
+      return count;
+    }
+    int pos = bl;
+    int tmp[512]; int nt = 0;
+    while (pos > 0) { tmp[nt++] = tokid[pos]; pos = prev[pos]; }
+    for (int k = nt - 1; k >= 0 && count < max_out; k--) out[count++] = tmp[k];
+    PHONON_FREE(dp); PHONON_FREE(prev); PHONON_FREE(tokid);
+    return count;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Flow LM (conditioners + streaming transformer + flow net)
+// ---------------------------------------------------------------------------
+struct FlowModel {
+  Gguf* g = nullptr;
+  // tensor pointers resolved at init
+  const uint8_t *tok_emb, *tok_proj, *tok_pad;
+  const uint8_t *ns_emb, *ns_proj;
+  const uint8_t *dd_proj;
+  const uint8_t *vn_emb, *vn_proj;
+
+  const uint8_t *bos_emb, *emb_mean, *emb_std;
+  const uint8_t *in_lin;
+  const uint8_t *out_norm_w, *out_norm_b;
+  const uint8_t *out_eos_w, *out_eos_b;
+
+  // transformer layers
+  struct Layer {
+    const uint8_t *norm1_w, *norm1_b, *norm2_w, *norm2_b;
+    const uint8_t *in_proj, *out_proj, *lin1, *lin2;
+  } layers[NL];
+
+  // flow net
+  struct TimeEmb {
+    const uint8_t *freqs, *w1, *b1, *w2, *b2, *alpha;
+  } time_emb[2];
+  const uint8_t *flow_cond_w, *flow_cond_b;
+  const uint8_t *flow_in_w, *flow_in_b;
+  struct ResBlock {
+    const uint8_t *in_ln_w, *in_ln_b;
+    const uint8_t *mlp0_w, *mlp0_b, *mlp2_w, *mlp2_b;
+    const uint8_t *ada_w, *ada_b;
+  } blocks[FLOW_DEPTH];
+  const uint8_t *final_ada_w, *final_ada_b;
+  const uint8_t *final_lin_w, *final_lin_b;
+
+  // runtime
+  uint16_t* kv = nullptr; // [NL][2][MAX_SEQ][D] fp16
+  int pos = 0;
+  float cond[D];
+  float t_emb[FLOW_STEPS][FLOW_DIM];
+  float* scratch = nullptr; // generic scratch
+  float* scratch2 = nullptr;
+  float* out_norm_scratch = nullptr;
+
+  // scratch layout sizes
+  size_t scratch_floats = 0;
+
+  bool resolve() {
+    Gguf& q = *g;
+    auto T = [&](const char* nm, const uint8_t** dst) -> bool {
+      const Tensor* t = gguf_t(q, nm);
+      if (!t) { printf("[phonon] missing tensor %s\n", nm); return false; }
+      *dst = t->data; return true;
+    };
+    bool ok = true;
+    ok &= T("flow_lm.condition_provider.conditioners.transcript_in_segment.embed.weight", &tok_emb);
+    ok &= T("flow_lm.condition_provider.conditioners.transcript_in_segment.output_proj.weight", &tok_proj);
+    ok &= T("flow_lm.condition_provider.conditioners.transcript_in_segment.learnt_padding", &tok_pad);
+    ok &= T("flow_lm.condition_provider.conditioners.num_speakers.embed.weight", &ns_emb);
+    ok &= T("flow_lm.condition_provider.conditioners.num_speakers.output_proj.weight", &ns_proj);
+    ok &= T("flow_lm.condition_provider.conditioners.duration_delta.output_proj.weight", &dd_proj);
+    ok &= T("flow_lm.condition_provider.conditioners.voice_name.embed.weight", &vn_emb);
+    ok &= T("flow_lm.condition_provider.conditioners.voice_name.output_proj.weight", &vn_proj);
+    ok &= T("flow_lm.bos_emb", &bos_emb);
+    ok &= T("flow_lm.emb_mean", &emb_mean);
+    ok &= T("flow_lm.emb_std", &emb_std);
+    ok &= T("flow_lm.input_linear.weight", &in_lin);
+    ok &= T("flow_lm.out_norm.weight", &out_norm_w);
+    ok &= T("flow_lm.out_norm.bias", &out_norm_b);
+    ok &= T("flow_lm.out_eos.weight", &out_eos_w);
+    ok &= T("flow_lm.out_eos.bias", &out_eos_b);
+    for (int i = 0; i < NL && ok; i++) {
+      char nm[160];
+      auto L = [&](const char* suffix, const uint8_t** dst) {
+        snprintf(nm, sizeof(nm), "flow_lm.transformer.layers.%d.%s", i, suffix);
+        return T(nm, dst);
+      };
+      ok &= L("norm1.weight", &layers[i].norm1_w);
+      ok &= L("norm1.bias", &layers[i].norm1_b);
+      ok &= L("norm2.weight", &layers[i].norm2_w);
+      ok &= L("norm2.bias", &layers[i].norm2_b);
+      ok &= L("self_attn.in_proj.weight", &layers[i].in_proj);
+      ok &= L("self_attn.out_proj.weight", &layers[i].out_proj);
+      ok &= L("linear1.weight", &layers[i].lin1);
+      ok &= L("linear2.weight", &layers[i].lin2);
+    }
+    for (int i = 0; i < 2 && ok; i++) {
+      char nm[160];
+      auto L = [&](const char* suffix, const uint8_t** dst) {
+        snprintf(nm, sizeof(nm), "flow_lm.flow_net.time_embed.%d.%s", i, suffix);
+        return T(nm, dst);
+      };
+      ok &= L("freqs", &time_emb[i].freqs);
+      ok &= L("mlp.0.weight", &time_emb[i].w1);
+      ok &= L("mlp.0.bias", &time_emb[i].b1);
+      ok &= L("mlp.2.weight", &time_emb[i].w2);
+      ok &= L("mlp.2.bias", &time_emb[i].b2);
+      ok &= L("mlp.3.alpha", &time_emb[i].alpha);
+    }
+    ok &= T("flow_lm.flow_net.cond_embed.weight", &flow_cond_w);
+    ok &= T("flow_lm.flow_net.cond_embed.bias", &flow_cond_b);
+    ok &= T("flow_lm.flow_net.input_proj.weight", &flow_in_w);
+    ok &= T("flow_lm.flow_net.input_proj.bias", &flow_in_b);
+    for (int i = 0; i < FLOW_DEPTH && ok; i++) {
+      char nm[160];
+      auto L = [&](const char* suffix, const uint8_t** dst) {
+        snprintf(nm, sizeof(nm), "flow_lm.flow_net.res_blocks.%d.%s", i, suffix);
+        return T(nm, dst);
+      };
+      ok &= L("in_ln.weight", &blocks[i].in_ln_w);
+      ok &= L("in_ln.bias", &blocks[i].in_ln_b);
+      ok &= L("mlp.0.weight", &blocks[i].mlp0_w);
+      ok &= L("mlp.0.bias", &blocks[i].mlp0_b);
+      ok &= L("mlp.2.weight", &blocks[i].mlp2_w);
+      ok &= L("mlp.2.bias", &blocks[i].mlp2_b);
+      ok &= L("adaLN_modulation.1.weight", &blocks[i].ada_w);
+      ok &= L("adaLN_modulation.1.bias", &blocks[i].ada_b);
+    }
+    ok &= T("flow_lm.flow_net.final_layer.adaLN_modulation.1.weight", &final_ada_w);
+    ok &= T("flow_lm.flow_net.final_layer.adaLN_modulation.1.bias", &final_ada_b);
+    ok &= T("flow_lm.flow_net.final_layer.linear.weight", &final_lin_w);
+    ok &= T("flow_lm.flow_net.final_layer.linear.bias", &final_lin_b);
+    return ok;
+  }
+
+  bool init(Gguf* gguf, int voice_id) {
+    g = gguf;
+    if (!resolve()) return false;
+    // allocate KV
+    kv = (uint16_t*)PHONON_MALLOC((size_t)NL * 2 * MAX_SEQ * D * sizeof(uint16_t));
+    if (!kv) return false;
+    memset(kv, 0, (size_t)NL * 2 * MAX_SEQ * D * sizeof(uint16_t));
+    // scratch: max batch 64: x 64*D, norm 64*D, qkv 64*768, h 64*FF, attn 64*D, score 512, plus misc
+    scratch_floats = 32 * D + 32 * D + 32 * (3 * D) + 32 * FF + 32 * D + MAX_SEQ + 2048;
+    scratch = (float*)PHONON_MALLOC(sizeof(float) * scratch_floats);
+    if (!scratch) return false;
+    out_norm_scratch = (float*)PHONON_MALLOC(sizeof(float) * D);
+    if (!out_norm_scratch) return false;
+    // condition vector
+    memset(cond, 0, sizeof(cond));
+    // num_speakers = "1" -> id 1 (possible_values ["0","1","2"])
+    add_lut_condition(ns_emb, ns_proj, 1, 16);
+    // duration_delta = 0.0 -> sin embedding: cos(0)=1 for first 64, sin(0)=0 for last 64
+    {
+      float se[128];
+      for (int i = 0; i < 64; i++) { se[i] = 1.f; se[64 + i] = 0.f; }
+      float out[D];
+      linear_bf16(out, dd_proj, nullptr, se, 128, D);
+      vec_add(cond, cond, out, D);
+    }
+    // voice_name -> id
+    add_lut_condition(vn_emb, vn_proj, voice_id, 128);
+    // preset time embeddings for LSD steps (s=i/steps, t=(i+1)/steps)
+    for (int s = 0; s < FLOW_STEPS; s++) {
+      float ts = (float)s / (float)FLOW_STEPS;
+      float tt = (float)(s + 1) / (float)FLOW_STEPS;
+      float e0[FLOW_DIM], e1[FLOW_DIM];
+      time_embed(time_emb[0], ts, e0);
+      time_embed(time_emb[1], tt, e1);
+      for (int i = 0; i < FLOW_DIM; i++) t_emb[s][i] = 0.5f * (e0[i] + e1[i]);
+    }
+    pos = 0;
+    return true;
+  }
+
+  void release() {
+    if (kv) { PHONON_FREE(kv); kv = nullptr; }
+    if (scratch) { PHONON_FREE(scratch); scratch = nullptr; }
+    if (out_norm_scratch) { PHONON_FREE(out_norm_scratch); out_norm_scratch = nullptr; }
+  }
+
+  void add_lut_condition(const uint8_t* emb, const uint8_t* proj, int id, int dim) {
+    float row[256];
+    bf16_to_vec(row, emb + (size_t)id * dim * 2, dim);
+    float out[D];
+    linear_bf16(out, proj, nullptr, row, dim, D);
+    vec_add(cond, cond, out, D);
+  }
+
+  void time_embed(const TimeEmb& te, float tval, float* out) {
+    float freqs[128];
+    bf16_to_vec(freqs, te.freqs, 128);
+    float emb[256];
+    for (int i = 0; i < 128; i++) {
+      float a = tval * freqs[i];
+      emb[i] = cosf(a);
+      emb[128 + i] = sinf(a);
+    }
+    float h[FLOW_DIM], h2[FLOW_DIM];
+    linear_bf16(h, te.w1, te.b1, emb, 256, FLOW_DIM);
+    for (int i = 0; i < FLOW_DIM; i++) h[i] = silu_f(h[i]);
+    linear_bf16(h2, te.w2, te.b2, h, FLOW_DIM, FLOW_DIM);
+    // rms norm (uncentred), eps 1e-5, scale by alpha
+    float ms = 0.f;
+    for (int i = 0; i < FLOW_DIM; i++) ms += h2[i] * h2[i];
+    ms /= (float)FLOW_DIM;
+    float inv = 1.f / sqrtf(ms + 1e-5f);
+    for (int i = 0; i < FLOW_DIM; i++) out[i] = h2[i] * inv * bf16_at(te.alpha + 2 * i);
+  }
+
+  void token_embed(int32_t id, float* out) {
+    float row[TOK_DIM];
+    if (id < 0 || id >= VOCAB - 1) id = 0;
+    bf16_to_vec(row, tok_emb + (size_t)id * TOK_DIM * 2, TOK_DIM);
+    linear_bf16(out, tok_proj, nullptr, row, TOK_DIM, D);
+  }
+
+  // One flow net evaluation: c = t_out (D), x = current latent (LDIM) -> dir (LDIM)
+  void flow_forward(const float* c_in, const float* t_emb_step, const float* x_in, float* dir) {
+    float x[FLOW_DIM], c[FLOW_DIM], y[FLOW_DIM], yact[FLOW_DIM];
+    linear_bf16(x, flow_in_w, flow_in_b, x_in, LDIM, FLOW_DIM);
+    linear_bf16(c, flow_cond_w, flow_cond_b, c_in, D, FLOW_DIM);
+    for (int i = 0; i < FLOW_DIM; i++) y[i] = c[i] + t_emb_step[i];
+    for (int i = 0; i < FLOW_DIM; i++) yact[i] = silu_f(y[i]);
+    for (int b = 0; b < FLOW_DEPTH; b++) {
+      const ResBlock& rb = blocks[b];
+      float ada[3 * FLOW_DIM];
+      linear_bf16(ada, rb.ada_w, rb.ada_b, yact, FLOW_DIM, 3 * FLOW_DIM);
+      float ln[FLOW_DIM], h[FLOW_DIM], h2[FLOW_DIM];
+      layernorm(ln, x, rb.in_ln_w, rb.in_ln_b, FLOW_DIM, 1e-6f);
+      for (int i = 0; i < FLOW_DIM; i++)
+        h[i] = ln[i] * (1.f + ada[FLOW_DIM + i]) + ada[i];
+      linear_bf16(h2, rb.mlp0_w, rb.mlp0_b, h, FLOW_DIM, FLOW_DIM);
+      for (int i = 0; i < FLOW_DIM; i++) h2[i] = silu_f(h2[i]);
+      linear_bf16(h, rb.mlp2_w, rb.mlp2_b, h2, FLOW_DIM, FLOW_DIM);
+      for (int i = 0; i < FLOW_DIM; i++) x[i] += ada[2 * FLOW_DIM + i] * h[i];
+    }
+    float ada[2 * FLOW_DIM];
+    linear_bf16(ada, final_ada_w, final_ada_b, yact, FLOW_DIM, 2 * FLOW_DIM);
+    // final layer norm with weight=1, bias=0, eps 1e-6, modulated
+    float mean = 0.f;
+    for (int i = 0; i < FLOW_DIM; i++) mean += x[i];
+    mean /= (float)FLOW_DIM;
+    float var = 0.f;
+    for (int i = 0; i < FLOW_DIM; i++) { float d = x[i] - mean; var += d * d; }
+    float inv = 1.f / sqrtf(var / (float)FLOW_DIM + 1e-6f);
+    float xn[FLOW_DIM];
+    for (int i = 0; i < FLOW_DIM; i++) {
+      float ln = (x[i] - mean) * inv;
+      xn[i] = ln * (1.f + ada[FLOW_DIM + i]) + ada[i];
+    }
+    linear_bf16(dir, final_lin_w, final_lin_b, xn, FLOW_DIM, LDIM);
+  }
+
+  // Transformer forward for T rows at [base_pos..base_pos+T-1]; x is [T][D] in/out (modified).
+  void transformer_forward(float* xin, int T) {
+    const int base_pos = pos;
+    float* x = scratch;                                 // T*D
+    float* norm = x + 32 * D;                           // T*D
+    float* qkv = norm + 32 * D;                         // T*3D
+    float* ffh = qkv + 32 * (3 * D);                    // T*FF
+    float* att = ffh + 32 * FF;                         // T*D
+    float* scores = att + 32 * D;                       // MAX_SEQ
+    memcpy(x, xin, sizeof(float) * T * D);
+    // inv freqs for RoPE (head dim 64, max period 10000)
+    float invf[HD / 2];
+    for (int i = 0; i < HD / 2; i++) invf[i] = 1.f / powf(10000.f, (float)i / (float)(HD / 2));
+    const float inv_sqrt_d = 1.f / sqrtf((float)HD);
+    uint16_t* K = kv; // layout [layer][2][MAX_SEQ][D]
+    for (int l = 0; l < NL; l++) {
+      Layer& ly = layers[l];
+      // norm1
+      for (int t = 0; t < T; t++) layernorm(norm + t * D, x + t * D, ly.norm1_w, ly.norm1_b, D, 1e-5f);
+      // qkv = norm @ in_proj^T (q8)
+      for (int t = 0; t < T; t++)
+        linear_q8(qkv + t * (3 * D), ly.in_proj, norm + t * D, D, 3 * D);
+      // apply RoPE to q,k and write k,v into cache
+      uint16_t* kcache = K + ((size_t)l * 2 + 0) * MAX_SEQ * D;
+      uint16_t* vcache = K + ((size_t)l * 2 + 1) * MAX_SEQ * D;
+      for (int t = 0; t < T; t++) {
+        int p = base_pos + t;
+        float* row = qkv + t * (3 * D);
+        for (int h = 0; h < HEADS; h++) {
+          float* q = row + h * HD;
+          float* kk = row + D + h * HD;
+          for (int i = 0; i < HD / 2; i++) {
+            float a = (float)p * invf[i];
+            float c = cosf(a), s = sinf(a);
+            float q0 = q[2*i], q1 = q[2*i+1];
+            q[2*i] = q0 * c - q1 * s; q[2*i+1] = q0 * s + q1 * c;
+            float k0 = kk[2*i], k1 = kk[2*i+1];
+            kk[2*i] = k0 * c - k1 * s; kk[2*i+1] = k0 * s + k1 * c;
+          }
+          uint16_t* kdst = kcache + (size_t)p * D + h * HD;
+          uint16_t* vdst = vcache + (size_t)p * D + h * HD;
+          for (int i = 0; i < HD; i++) {
+            kdst[i] = f32_to_f16(kk[i]);
+            vdst[i] = f32_to_f16(row[2 * D + h * HD + i]);
+          }
+        }
+      }
+      // attention per query/head
+      for (int t = 0; t < T; t++) {
+        const float* row = qkv + t * (3 * D);
+        int last_key = base_pos + t;
+        for (int h = 0; h < HEADS; h++) {
+          const float* q = row + h * HD;
+          int nk = last_key + 1;
+          for (int kpos = 0; kpos < nk; kpos++) {
+            const uint16_t* kd = kcache + (size_t)kpos * D + h * HD;
+            float s = 0.f;
+            for (int i = 0; i < HD; i++) s += q[i] * f16_to_f32(kd[i]);
+            scores[kpos] = s * inv_sqrt_d;
+          }
+          softmax_inplace(scores, nk);
+          float* acc = att + t * D + h * HD;
+          for (int i = 0; i < HD; i++) acc[i] = 0.f;
+          for (int kpos = 0; kpos < nk; kpos++) {
+            float w = scores[kpos];
+            const uint16_t* vd = vcache + (size_t)kpos * D + h * HD;
+            for (int i = 0; i < HD; i++) acc[i] += w * f16_to_f32(vd[i]);
+          }
+        }
+        // out_proj
+        float tmp[D];
+        linear_q8(tmp, ly.out_proj, att + t * D, D, D);
+        for (int i = 0; i < D; i++) x[t * D + i] += tmp[i];
+      }
+      PTR("layer %d att last %.5f %.5f %.5f", l, x[(T-1)*D], x[(T-1)*D+1], x[(T-1)*D+2]);
+      // ffn
+      for (int t = 0; t < T; t++) layernorm(norm + t * D, x + t * D, ly.norm2_w, ly.norm2_b, D, 1e-5f);
+      for (int t = 0; t < T; t++) {
+        linear_q8(ffh + t * FF, ly.lin1, norm + t * D, D, FF);
+        for (int i = 0; i < FF; i++) ffh[t * FF + i] = gelu_erf(ffh[t * FF + i]);
+        float tmp[D];
+        linear_q8(tmp, ly.lin2, ffh + t * FF, FF, D);
+        for (int i = 0; i < D; i++) x[t * D + i] += tmp[i];
+      }
+      PTR("layer %d ff last %.5f %.5f %.5f", l, x[(T-1)*D], x[(T-1)*D+1], x[(T-1)*D+2]);
+    }
+    memcpy(xin, x, sizeof(float) * T * D);
+    pos = base_pos + T;
+  }
+
+  void out_norm_eos(const float* x, float* out, float* eos_logit) {
+    layernorm(out, x, out_norm_w, out_norm_b, D, 1e-5f);
+    float e = bf16_at(out_eos_b);
+    for (int i = 0; i < D; i++) e += bf16_at(out_eos_w + 2 * i) * out[i];
+    if (eos_logit) *eos_logit = e;
+  }
+
+  // Prefill text tokens plus BOS; stores pending t_out.
+  bool prefill(const int32_t* tokens, int nt, float* t_out) {
+    if (nt <= 0 || nt + 1 > 32 || pos + nt + 1 > MAX_SEQ) return false;
+    // tex = scratch start? use separate stack/heap buffer for T*D; T up to 64 -> 64KB too big stack; use malloc or scratch before transformer uses it (transformer overwrites scratch). We can build input in a temp PSRAM buffer.
+    float* inp = (float*)PHONON_MALLOC(sizeof(float) * (nt + 1) * D);
+    if (!inp) return false;
+    for (int i = 0; i < nt; i++) token_embed(tokens[i], inp + i * D);
+    // BOS at last row: input_linear(bos_emb) + cond
+    float bos[LDIM], bl[D];
+    bf16_to_vec(bos, bos_emb, LDIM);
+    linear_bf16(bl, in_lin, nullptr, bos, LDIM, D);
+    for (int i = 0; i < D; i++) inp[nt * D + i] = bl[i] + cond[i];
+    PTR("prefill input row0 %.5f %.5f %.5f, bos row %.5f %.5f %.5f, cond %.5f %.5f %.5f",
+        inp[0], inp[1], inp[2], inp[nt * D], inp[nt * D + 1], inp[nt * D + 2], cond[0], cond[1], cond[2]);
+    transformer_forward(inp, nt + 1);
+    out_norm_eos(inp + nt * D, t_out, nullptr);
+    PTR("prefill out %.5f %.5f %.5f %.5f", t_out[0], t_out[1], t_out[2], t_out[3]);
+    PHONON_FREE(inp);
+    return true;
+  }
+
+  // One frame: given previous latent (or null for first frame already prefilled), produce next latent.
+  // If first==true, use the prefilled pending t_out; else run transformer step on prev latent.
+  void step(const float* prev_latent, const float* pending_t_out, float* out_t, float* latent_out,
+            float* eos_logit, float temp, uint64_t* rng_state) {
+    float xin[D];
+    if (pending_t_out) {
+      memcpy(out_t, pending_t_out, sizeof(float) * D);
+      float e = bf16_at(out_eos_b);
+      for (int i = 0; i < D; i++) e += bf16_at(out_eos_w + 2 * i) * out_t[i];
+      if (eos_logit) *eos_logit = e;
+    } else {
+      float il[D];
+      linear_bf16(il, in_lin, nullptr, prev_latent, LDIM, D);
+      for (int i = 0; i < D; i++) xin[i] = il[i] + cond[i];
+      transformer_forward(xin, 1);
+      out_norm_eos(xin, out_t, eos_logit);
+    }
+    // sample noise z ~ N(0, sqrt(temp)); temp==0 => 0
+    float cur[LDIM], noise[LDIM];
+    for (int i = 0; i < LDIM; i++) {
+      float z = 0.f;
+      if (temp > 0.f) {
+        // Box-Muller using xorshift64*
+        auto nextu = [&]() -> float {
+          uint64_t x = *rng_state; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; *rng_state = x;
+          return (float)((x * 2685821657736338717ULL) >> 11) * (1.0f / 9007199254740992.0f);
+        };
+        float u1 = nextu(); if (u1 < 1e-7f) u1 = 1e-7f;
+        float u2 = nextu();
+        z = sqrtf(-2.f * logf(u1)) * cosf(6.28318530718f * u2) * sqrtf(temp);
+      }
+      noise[i] = z; cur[i] = z;
+    }
+    for (int s = 0; s < FLOW_STEPS; s++) {
+      float dir[LDIM];
+      flow_forward(out_t, t_emb[s], cur, dir);
+      for (int i = 0; i < LDIM; i++) cur[i] += dir[i] / (float)FLOW_STEPS;
+    }
+    memcpy(latent_out, cur, sizeof(float) * LDIM);
+  }
+};
+
+
+// ---------------------------------------------------------------------------
+// Mimi decoder (SEANet + 12-layer transformer + depthwise upsample + quantizer proj)
+// ---------------------------------------------------------------------------
+struct MimiModel {
+  Gguf* g = nullptr;
+  const uint8_t *qproj, *up_w;
+  const uint8_t *tr_in;
+  struct TLayer {
+    const uint8_t *n1w, *n1b, *n2w, *n2b;
+    const uint8_t *inp, *outp, *l1, *l2, *ls1, *ls2;
+  } tl[MIMI_NL];
+  const uint8_t *c0_w, *c0_b;
+  const uint8_t *ct0_w, *ct0_b;
+  const uint8_t *r1a_w, *r1a_b, *r1b_w, *r1b_b;
+  const uint8_t *ct1_w, *ct1_b;
+  const uint8_t *r2a_w, *r2a_b, *r2b_w, *r2b_b;
+  const uint8_t *ct2_w, *ct2_b;
+  const uint8_t *r3a_w, *r3a_b, *r3b_w, *r3b_b;
+  const uint8_t *cf_w, *cf_b;
+
+  uint16_t* kv = nullptr; // [NL][2][CAP][D]
+  int abs_off = 0;
+  float invf[32];
+
+  // streaming states
+  float* prev_init; float* prev_res1a; float* prev_res2a; float* prev_res3a; float* prev_final;
+  float* part_up; float* part_c1; float* part_c2; float* part_c3;
+
+  // scratch
+  float* tr_x; float* tr_norm; float* tr_qkv; float* tr_ff; float* tr_att; float* tr_scores;
+  float* up;
+  float* P; float* Q; float* R;
+  float* wb; // internal SRAM weight block buffer (16384 floats)
+  float* xw; // internal SRAM conv input window
+  float* yb; // internal SRAM conv output block
+  float* wf; // internal SRAM unpacked conv1d weight row (512 floats)
+
+  bool resolve() {
+    Gguf& q = *g;
+    auto T = [&](const char* nm, const uint8_t** dst) -> bool {
+      const Tensor* t = gguf_t(q, nm);
+      if (!t) { printf("[phonon] missing tensor %s\n", nm); return false; }
+      *dst = t->data; return true;
+    };
+    bool ok = true;
+    ok &= T("mimi.quantizer.output_proj.weight", &qproj);
+    ok &= T("mimi.upsample.convtr.convtr.weight", &up_w);
+    ok &= T("mimi.decoder_transformer.input_proj.weight", &tr_in);
+    for (int i = 0; i < MIMI_NL && ok; i++) {
+      char nm[180];
+      auto L = [&](const char* suffix, const uint8_t** dst) {
+        snprintf(nm, sizeof(nm), "mimi.decoder_transformer.transformer.layers.%d.%s", i, suffix);
+        return T(nm, dst);
+      };
+      ok &= L("norm1.weight", &tl[i].n1w);
+      ok &= L("norm1.bias", &tl[i].n1b);
+      ok &= L("norm2.weight", &tl[i].n2w);
+      ok &= L("norm2.bias", &tl[i].n2b);
+      ok &= L("self_attn.in_proj.weight", &tl[i].inp);
+      ok &= L("self_attn.out_proj.weight", &tl[i].outp);
+      ok &= L("linear1.weight", &tl[i].l1);
+      ok &= L("linear2.weight", &tl[i].l2);
+      ok &= L("layer_scale_1.scale", &tl[i].ls1);
+      ok &= L("layer_scale_2.scale", &tl[i].ls2);
+    }
+    ok &= T("mimi.decoder.model.0.conv.weight", &c0_w);
+    ok &= T("mimi.decoder.model.0.conv.bias", &c0_b);
+    ok &= T("mimi.decoder.model.2.convtr.weight", &ct0_w);
+    ok &= T("mimi.decoder.model.2.convtr.bias", &ct0_b);
+    ok &= T("mimi.decoder.model.3.block.1.conv.weight", &r1a_w);
+    ok &= T("mimi.decoder.model.3.block.1.conv.bias", &r1a_b);
+    ok &= T("mimi.decoder.model.3.block.3.conv.weight", &r1b_w);
+    ok &= T("mimi.decoder.model.3.block.3.conv.bias", &r1b_b);
+    ok &= T("mimi.decoder.model.5.convtr.weight", &ct1_w);
+    ok &= T("mimi.decoder.model.5.convtr.bias", &ct1_b);
+    ok &= T("mimi.decoder.model.6.block.1.conv.weight", &r2a_w);
+    ok &= T("mimi.decoder.model.6.block.1.conv.bias", &r2a_b);
+    ok &= T("mimi.decoder.model.6.block.3.conv.weight", &r2b_w);
+    ok &= T("mimi.decoder.model.6.block.3.conv.bias", &r2b_b);
+    ok &= T("mimi.decoder.model.8.convtr.weight", &ct2_w);
+    ok &= T("mimi.decoder.model.8.convtr.bias", &ct2_b);
+    ok &= T("mimi.decoder.model.9.block.1.conv.weight", &r3a_w);
+    ok &= T("mimi.decoder.model.9.block.1.conv.bias", &r3a_b);
+    ok &= T("mimi.decoder.model.9.block.3.conv.weight", &r3b_w);
+    ok &= T("mimi.decoder.model.9.block.3.conv.bias", &r3b_b);
+    ok &= T("mimi.decoder.model.11.conv.weight", &cf_w);
+    ok &= T("mimi.decoder.model.11.conv.bias", &cf_b);
+    return ok;
+  }
+
+  static float* alloc_f(size_t n) {
+    float* p = (float*)PHONON_MALLOC(sizeof(float) * n);
+    if (p) memset(p, 0, sizeof(float) * n);
+    return p;
+  }
+
+  bool init(Gguf* gguf) {
+    g = gguf;
+    if (!resolve()) return false;
+    kv = (uint16_t*)PHONON_MALLOC((size_t)MIMI_NL * 2 * MIMI_CAP * MIMI_D * sizeof(uint16_t));
+    if (!kv) return false;
+    prev_init = alloc_f(128 * 2);
+    prev_res1a = alloc_f(128 * 2);
+    prev_res2a = alloc_f(64 * 2);
+    prev_res3a = alloc_f(32 * 2);
+    prev_final = alloc_f(32 * 2);
+    part_up = alloc_f(512 * 16);
+    part_c1 = alloc_f(128 * 6);
+    part_c2 = alloc_f(64 * 5);
+    part_c3 = alloc_f(32 * 4);
+    auto ai = [&](size_t n) -> float* {
+      float* p = (float*)PHONON_MALLOC_INTERNAL(sizeof(float) * n);
+      if (p) memset(p, 0, sizeof(float) * n);
+      return p;
+    };
+    tr_x = ai(16 * MIMI_D);
+    tr_norm = ai(16 * MIMI_D);
+    tr_qkv = ai(16 * 3 * MIMI_D);
+    tr_ff = ai(16 * MIMI_FF);
+    tr_att = ai(16 * MIMI_D);
+    tr_scores = ai(MIMI_CAP);
+    wb = ai(16384);
+    xw = ai(128 * 18);
+    yb = ai(256 * 16);
+    wf = ai(512);
+    up = alloc_f(512 * 16);
+    P = alloc_f(65536);
+    Q = alloc_f(32768);
+    R = alloc_f(32768);
+    if (!prev_init || !prev_res1a || !prev_res2a || !prev_res3a || !prev_final ||
+        !part_up || !part_c1 || !part_c2 || !part_c3 ||
+        !tr_x || !tr_norm || !tr_qkv || !tr_ff || !tr_att || !tr_scores ||
+        !up || !P || !Q || !R || !wb || !xw || !yb || !wf) return false;
+    for (int i = 0; i < 32; i++) invf[i] = 1.f / powf(10000.f, (float)i / 32.f);
+    reset();
+    return true;
+  }
+
+  void release() {
+    auto fr = [&](float* p) { if (p) PHONON_FREE(p); };
+    if (kv) { PHONON_FREE(kv); kv = nullptr; }
+    fr(prev_init); fr(prev_res1a); fr(prev_res2a); fr(prev_res3a); fr(prev_final);
+    fr(part_up); fr(part_c1); fr(part_c2); fr(part_c3);
+    fr(tr_x); fr(tr_norm); fr(tr_qkv); fr(tr_ff); fr(tr_att); fr(tr_scores);
+    fr(up); fr(P); fr(Q); fr(R); fr(wb); fr(xw); fr(yb); fr(wf);
+  }
+
+  void reset() {
+    abs_off = 0;
+    auto z = [&](float* p, size_t n) { memset(p, 0, sizeof(float) * n); };
+    z(prev_init, 128 * 2); z(prev_res1a, 128 * 2); z(prev_res2a, 64 * 2);
+    z(prev_res3a, 32 * 2); z(prev_final, 32 * 2);
+    z(part_up, 512 * 16); z(part_c1, 128 * 6); z(part_c2, 64 * 5); z(part_c3, 32 * 4);
+  }
+
+  static void elu_inplace(float* x, int n) {
+    for (int i = 0; i < n; i++) x[i] = x[i] > 0.f ? x[i] : (expf(x[i]) - 1.f);
+  }
+  static void elu_to(float* dst, const float* src, int n) {
+    for (int i = 0; i < n; i++) dst[i] = src[i] > 0.f ? src[i] : (expf(src[i]) - 1.f);
+  }
+
+  // Conv1d with BF16 weights, stride 1, causal streaming (zero padding), optional add-to-y
+  // and optional ELU on the input (state stores post-ELU values). Time is processed in
+  // blocks of 16 with the input window and output block in internal SRAM, so inner loops
+  // never touch PSRAM.
+  void conv1d_stream(const float* x, int inC, int T, int outC, int K,
+                     const uint8_t* W, const uint8_t* bias, float* prev,
+                     float* y, bool add, bool elu_in = false) {
+    const int P = K - 1;
+    const int TB = 16;
+    for (int t0 = 0; t0 < T; t0 += TB) {
+      int tb = T - t0; if (tb > TB) tb = TB;
+      const int wlen = tb + P;
+      // build input window [inC][wlen]: positions t0-P .. t0+tb-1
+      for (int i = 0; i < inC; i++) {
+        float* dst = xw + i * wlen;
+        const float* src = x + i * T;
+        for (int j = 0; j < wlen; j++) {
+          int idx = t0 - P + j;
+          float v;
+          if (idx < 0) v = (P > 0 && prev) ? prev[i * P + (P + idx)] : 0.f;
+          else v = src[idx];
+          if (elu_in) v = v > 0.f ? v : (expf(v) - 1.f);
+          dst[j] = v;
+        }
+      }
+      for (int o = 0; o < outC; o++) {
+        float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+        // unpack this output channel's weights into internal float buffer
+        for (int i = 0; i < inC; i++) {
+          const uint8_t* wrow = W + ((size_t)o * inC + i) * K * 2;
+          for (int kk = 0; kk < K; kk++) wf[i * K + kk] = bf16_at(wrow + 2 * kk);
+        }
+        float* yd = yb + o * tb;
+        for (int tt = 0; tt < tb; tt++) {
+          float acc = bv + (add ? y[o * T + t0 + tt] : 0.f);
+          for (int i = 0; i < inC; i++) {
+            const float* xr = xw + i * wlen + tt;
+            const float* wr = wf + i * K;
+            for (int kk = 0; kk < K; kk++) acc += xr[kk] * wr[kk];
+          }
+          yd[tt] = acc;
+        }
+        for (int tt = 0; tt < tb; tt++) y[o * T + t0 + tt] = yd[tt];
+      }
+    }
+    if (P > 0 && prev) {
+      for (int i = 0; i < inC; i++) {
+        for (int j = 0; j < P; j++) {
+          float v = x[i * T + (T - P) + j];
+          if (elu_in) v = v > 0.f ? v : (expf(v) - 1.f);
+          prev[i * P + j] = v;
+        }
+      }
+    }
+  }
+
+  // ConvTranspose1d, BF16 weights, stride = K/2 streaming with partial overlap buffer.
+  // x is [inC][T], y is [outC][T*stride] (bias included).
+  // Output channels are processed in blocks; each block's weights are unpacked into
+  // internal SRAM in [i][kk][o_in_block] layout so the inner loop avoids flash cache
+  // thrashing and reads x once per output position per block.
+  void convtr_stream(const float* x, int inC, int T, int outC, int K, int stride, int groups,
+                     const uint8_t* W, const uint8_t* bias, float* partial, float* y) {
+    const int pt = K - stride;
+    const int outLen = T * stride;
+    if (groups == inC) {
+      // depthwise: outC == inC, out_per_group == 1
+      for (int o = 0; o < outC; o++) {
+        float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+        const uint8_t* wrow = W + (size_t)o * K * 2;
+        for (int r = 0; r < outLen + pt; r++) {
+          int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+          int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+          float acc = 0.f;
+          for (int t = tmin; t <= tmax; t++) {
+            int kk = r - t * stride;
+            acc += x[o * T + t] * bf16_at(wrow + 2 * kk);
+          }
+          if (r < outLen) y[o * outLen + r] = acc + bv + (r < pt ? partial[o * pt + r] : 0.f);
+          else partial[o * pt + (r - outLen)] = acc;
+        }
+      }
+      return;
+    }
+    // groups == 1
+    int maxob = 16384 / (inC * K);
+    if (maxob < 1) maxob = 1;
+    if (maxob > outC) maxob = outC;
+    for (int ob = 0; ob < outC; ob += maxob) {
+      int nb = outC - ob; if (nb > maxob) nb = maxob;
+      // unpack weights: wb[(i*K+kk)*nb + j]
+      for (int j = 0; j < nb; j++) {
+        int o = ob + j;
+        for (int i = 0; i < inC; i++) {
+          const uint8_t* wr = W + ((size_t)i * outC + o) * K * 2;
+          for (int kk = 0; kk < K; kk++)
+            wb[(i * K + kk) * nb + j] = bf16_at(wr + 2 * kk);
+        }
+      }
+      for (int r = 0; r < outLen + pt; r++) {
+        int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+        int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+        float acc[32];
+        for (int j = 0; j < nb; j++) {
+          int o = ob + j;
+          if (r < outLen) {
+            acc[j] = (bias ? bf16_at(bias + 2 * o) : 0.f) + (r < pt ? partial[o * pt + r] : 0.f);
+          } else acc[j] = 0.f;
+        }
+        for (int t = tmin; t <= tmax; t++) {
+          int kk = r - t * stride;
+          for (int i = 0; i < inC; i++) {
+            float xv = x[i * T + t];
+            const float* w = wb + (i * K + kk) * nb;
+            for (int j = 0; j < nb; j++) acc[j] += xv * w[j];
+          }
+        }
+        if (r < outLen) {
+          for (int j = 0; j < nb; j++) y[(ob + j) * outLen + r] = acc[j];
+        } else {
+          for (int j = 0; j < nb; j++) partial[(ob + j) * pt + (r - outLen)] = acc[j];
+        }
+      }
+    }
+  }
+
+  // k1 linear conv adding into y (residual); input already ELU'd.
+  void conv1x1_add(const float* x, int inC, int T, int outC,
+                   const uint8_t* W, const uint8_t* bias, float* y) {
+    for (int o = 0; o < outC; o++) {
+      float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+      for (int t = 0; t < T; t++) {
+        float acc = bv;
+        for (int i = 0; i < inC; i++) {
+          acc += x[i * T + t] * bf16_at(W + ((size_t)o * inC + i) * 2);
+        }
+        y[o * T + t] += acc;
+      }
+    }
+  }
+
+  void transformer_forward(float* x) { // x [16][MIMI_D], in/out
+    const int T = 16;
+    const int base = abs_off;
+    const float inv_sqrt_d = 1.f / sqrtf((float)MIMI_HD);
+    uint16_t* Kbase = kv;
+    for (int l = 0; l < MIMI_NL; l++) {
+      TLayer& ly = tl[l];
+      for (int t = 0; t < T; t++) layernorm(tr_norm + t * MIMI_D, x + t * MIMI_D, ly.n1w, ly.n1b, MIMI_D, 1e-5f);
+      linear_bf16_batch16(tr_qkv, ly.inp, nullptr, tr_norm, MIMI_D, 3 * MIMI_D);
+      uint16_t* kc = Kbase + ((size_t)l * 2 + 0) * MIMI_CAP * MIMI_D;
+      uint16_t* vc = Kbase + ((size_t)l * 2 + 1) * MIMI_CAP * MIMI_D;
+      for (int t = 0; t < T; t++) {
+        int p = base + t;
+        float* row = tr_qkv + t * (3 * MIMI_D);
+        for (int h = 0; h < MIMI_HEADS; h++) {
+          float* q = row + h * MIMI_HD;
+          float* kk = row + MIMI_D + h * MIMI_HD;
+          for (int i = 0; i < MIMI_HD / 2; i++) {
+            float a = (float)p * invf[i];
+            float c = cosf(a), s = sinf(a);
+            float q0 = q[2*i], q1 = q[2*i+1];
+            q[2*i] = q0 * c - q1 * s; q[2*i+1] = q0 * s + q1 * c;
+            float k0 = kk[2*i], k1 = kk[2*i+1];
+            kk[2*i] = k0 * c - k1 * s; kk[2*i+1] = k0 * s + k1 * c;
+          }
+          int slot = p % MIMI_CAP;
+          uint16_t* kd = kc + (size_t)slot * MIMI_D + h * MIMI_HD;
+          uint16_t* vd = vc + (size_t)slot * MIMI_D + h * MIMI_HD;
+          for (int i = 0; i < MIMI_HD; i++) {
+            kd[i] = f32_to_f16(kk[i]);
+            vd[i] = f32_to_f16(row[2 * MIMI_D + h * MIMI_HD + i]);
+          }
+        }
+      }
+      for (int t = 0; t < T; t++) {
+        int qpos = base + t;
+        int kstart = qpos - (MIMI_CTX - 1);
+        if (kstart < 0) kstart = 0;
+        int nk = qpos - kstart + 1;
+        const float* row = tr_qkv + t * (3 * MIMI_D);
+        for (int h = 0; h < MIMI_HEADS; h++) {
+          const float* q = row + h * MIMI_HD;
+          for (int j = 0; j < nk; j++) {
+            int kpos = kstart + j;
+            int slot = kpos % MIMI_CAP;
+            const uint16_t* kd = kc + (size_t)slot * MIMI_D + h * MIMI_HD;
+            float s = 0.f;
+            for (int i = 0; i < MIMI_HD; i++) s += q[i] * f16_to_f32(kd[i]);
+            tr_scores[j] = s * inv_sqrt_d;
+          }
+          softmax_inplace(tr_scores, nk);
+          float* acc = tr_att + t * MIMI_D + h * MIMI_HD;
+          for (int i = 0; i < MIMI_HD; i++) acc[i] = 0.f;
+          for (int j = 0; j < nk; j++) {
+            float w = tr_scores[j];
+            int slot = (kstart + j) % MIMI_CAP;
+            const uint16_t* vd = vc + (size_t)slot * MIMI_D + h * MIMI_HD;
+            for (int i = 0; i < MIMI_HD; i++) acc[i] += w * f16_to_f32(vd[i]);
+          }
+        }
+      }
+      // attention output projection, batched over T
+      {
+        float tmp16[16 * MIMI_D];
+        linear_bf16_batch16(tmp16, ly.outp, nullptr, tr_att, MIMI_D, MIMI_D);
+        for (int t = 0; t < T; t++)
+          for (int i = 0; i < MIMI_D; i++)
+            x[t * MIMI_D + i] += tmp16[t * MIMI_D + i] * bf16_at(ly.ls1 + 2 * i);
+      }
+      for (int t = 0; t < T; t++) layernorm(tr_norm + t * MIMI_D, x + t * MIMI_D, ly.n2w, ly.n2b, MIMI_D, 1e-5f);
+      linear_bf16_batch16(tr_ff, ly.l1, nullptr, tr_norm, MIMI_D, MIMI_FF);
+      for (int i = 0; i < T * MIMI_FF; i++) tr_ff[i] = gelu_erf(tr_ff[i]);
+      {
+        float tmp16[16 * MIMI_D];
+        linear_bf16_batch16(tmp16, ly.l2, nullptr, tr_ff, MIMI_FF, MIMI_D);
+        for (int t = 0; t < T; t++)
+          for (int i = 0; i < MIMI_D; i++)
+            x[t * MIMI_D + i] += tmp16[t * MIMI_D + i] * bf16_at(ly.ls2 + 2 * i);
+      }
+    }
+    abs_off = base + T;
+  }
+
+  // latent[32] -> pcm[1920] floats (clipped to [-1,1] not applied here)
+  void decode_frame(const float* latent, const uint8_t* emb_mean, const uint8_t* emb_std, float* pcm) {
+    float den[LDIM];
+    for (int i = 0; i < LDIM; i++)
+      den[i] = latent[i] * bf16_at(emb_std + 2 * i) + bf16_at(emb_mean + 2 * i);
+    prof_mark("start");
+    // quantizer: [512] from 32
+    float qout[512];
+    for (int o = 0; o < 512; o++) {
+      const uint8_t* wrow = qproj + (size_t)o * LDIM * 2;
+      float acc = 0.f;
+      for (int i = 0; i < LDIM; i++) acc += den[i] * bf16_at(wrow + 2 * i);
+      qout[o] = acc;
+    }
+    prof_mark("quantizer");
+    // depthwise upsample: 512 ch, T=1 -> len 16
+    convtr_stream(qout, 512, 1, 512, 32, 16, 512, up_w, nullptr, part_up, up);
+    prof_mark("upsample");
+    // input_proj 512 -> 128 for T=16 (weights read once per output)
+    for (int o = 0; o < MIMI_D; o++) {
+      const uint8_t* wrow = tr_in + (size_t)o * 512 * 2;
+      float acc[16];
+      for (int t = 0; t < 16; t++) acc[t] = 0.f;
+      for (int i = 0; i < 512; i++) {
+        float wv = bf16_at(wrow + 2 * i);
+        for (int t = 0; t < 16; t++) acc[t] += wv * up[i * 16 + t];
+      }
+      for (int t = 0; t < 16; t++) tr_x[t * MIMI_D + o] = acc[t];
+    }
+    prof_mark("input_proj");
+    transformer_forward(tr_x);
+    prof_mark("transformer");
+    // transpose back to channel-major [128][16] in P
+    for (int c = 0; c < MIMI_D; c++)
+      for (int t = 0; t < 16; t++) P[c * 16 + t] = tr_x[t * MIMI_D + c];
+    // SEANet decoder
+    conv1d_stream(P, 128, 16, 256, 3, c0_w, c0_b, prev_init, Q, false);
+    prof_mark("init_conv");
+    elu_inplace(Q, 256 * 16);
+    convtr_stream(Q, 256, 16, 128, 12, 6, 1, ct0_w, ct0_b, part_c1, P);
+    prof_mark("convtr1");
+    // resblock 1: ch128 len96
+    conv1d_stream(P, 128, 96, 64, 3, r1a_w, r1a_b, prev_res1a, R, false, true);
+    prof_mark("res1_conv1");
+    elu_inplace(R, 64 * 96);
+    conv1d_stream(R, 64, 96, 128, 1, r1b_w, r1b_b, nullptr, P, true);
+    prof_mark("res1_conv2");
+    elu_inplace(P, 128 * 96);
+    convtr_stream(P, 128, 96, 64, 10, 5, 1, ct1_w, ct1_b, part_c2, Q);
+    prof_mark("convtr2");
+    // resblock 2: ch64 len480
+    conv1d_stream(Q, 64, 480, 32, 3, r2a_w, r2a_b, prev_res2a, R, false, true);
+    prof_mark("res2_conv1");
+    elu_inplace(R, 32 * 480);
+    conv1d_stream(R, 32, 480, 64, 1, r2b_w, r2b_b, nullptr, Q, true);
+    prof_mark("res2_conv2");
+    elu_inplace(Q, 64 * 480);
+    convtr_stream(Q, 64, 480, 32, 8, 4, 1, ct2_w, ct2_b, part_c3, P);
+    prof_mark("convtr3");
+    // resblock 3: ch32 len1920
+    conv1d_stream(P, 32, 1920, 16, 3, r3a_w, r3a_b, prev_res3a, R, false, true);
+    prof_mark("res3_conv1");
+    elu_inplace(R, 16 * 1920);
+    conv1d_stream(R, 16, 1920, 32, 1, r3b_w, r3b_b, nullptr, P, true);
+    prof_mark("res3_conv2");
+    elu_inplace(P, 32 * 1920);
+    conv1d_stream(P, 32, 1920, 1, 3, cf_w, cf_b, prev_final, pcm, false);
+    prof_mark("final_conv");
+  }
+};
+
+} // namespace phonon

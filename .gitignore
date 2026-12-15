@@ -1,0 +1,17 @@
+# build outputs
+phonon_idf/build/
+phonon_esp32/build/
+phonon_idf/sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# host binaries
+engine/host_flow
+engine/host_flow_asan
+engine/host_full
+engine/host_main
+
+# OS
+.DS_Store
+*.dSYM/

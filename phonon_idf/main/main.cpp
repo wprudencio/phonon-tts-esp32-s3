@@ -1,0 +1,86 @@
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include "esp_partition.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+#include "../../engine/phonon_engine.h"
+#include "tokenizer_data.h"
+using namespace phonon;
+
+#if PHONON_DEBUG
+namespace phonon {
+void phonon_trace(const char* fmt, ...) {
+  char b[256]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+  printf("%s\n", b);
+}
+}
+#endif
+
+static constexpr uint32_t kModelSize = 11505152;
+static constexpr int kMaxFrames = 14;
+
+extern "C" void app_main(void) {
+  vTaskDelay(pdMS_TO_TICKS(500));
+  printf("[phonon-idf] start, psram free=%u KB, cpu=%d MHz\n",
+         (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)/1024), CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+  esp_partition_subtype_t sub = (esp_partition_subtype_t)0x40;
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, sub, "model");
+  if (!part) { printf("model partition not found\n"); return; }
+  const void* map = nullptr;
+  esp_partition_mmap_handle_t mh;
+  esp_err_t err = esp_partition_mmap(part, 0, kModelSize, ESP_PARTITION_MMAP_DATA, &map, &mh);
+  if (err != ESP_OK || !map) { printf("mmap failed %d\n", (int)err); return; }
+  Gguf g;
+  if (!gguf_parse(g, (const uint8_t*)map, kModelSize)) { printf("gguf fail\n"); return; }
+  static Tokenizer tok;
+  if (!tok.load(kTokenizerData, kTokenizerDataSize)) { printf("tok fail\n"); return; }
+  int32_t toks[64];
+  int nt = tok.encode("Hello from Phonon.", toks, 64);
+  printf("tokens(%d):", nt); for (int i=0;i<nt;i++) printf(" %d", (int)toks[i]); printf("\n");
+  FlowModel* fm = (FlowModel*)PHONON_MALLOC(sizeof(FlowModel));
+  MimiModel* mm = (MimiModel*)PHONON_MALLOC(sizeof(MimiModel));
+  new (fm) FlowModel(); new (mm) MimiModel();
+  if (!fm->init(&g, 0)) { printf("flow init fail\n"); return; }
+  printf("flow ok psram free=%u KB cond %.5f %.5f %.5f\n",
+         (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)/1024), fm->cond[0], fm->cond[1], fm->cond[2]);
+  if (!mm->init(&g)) { printf("mimi init fail\n"); return; }
+  printf("mimi ok psram free=%u KB\n", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)/1024));
+  float t_out[D], latent[LDIM], eos=0;
+  int64_t t0 = esp_timer_get_time();
+  if (!fm->prefill(toks, nt, t_out)) { printf("prefill fail\n"); return; }
+  printf("prefill %lld ms, t_out=[%.5f %.5f %.5f %.5f]\n",
+         (long long)((esp_timer_get_time()-t0)/1000), t_out[0], t_out[1], t_out[2], t_out[3]);
+  uint64_t rng = 12345;
+  if (kMaxFrames > 0) printf("PCM_START\n");
+  for (int f = 0; f < kMaxFrames; f++) {
+    int64_t tf = esp_timer_get_time();
+    float lat[LDIM];
+    fm->step(f == 0 ? nullptr : latent, f == 0 ? t_out : nullptr, t_out, lat, &eos, 0.f, &rng);
+    memcpy(latent, lat, sizeof(latent));
+    int64_t tm = esp_timer_get_time();
+    float frame[FRAME_SAMPLES];
+    mm->decode_frame(latent, fm->emb_mean, fm->emb_std, frame);
+    int64_t td = esp_timer_get_time();
+    printf("frame %d flow_ms=%lld mimi_ms=%lld eos=%.3f\n",
+           f, (long long)((tm-tf)/1000), (long long)((td-tm)/1000), eos);
+    static int16_t pcm16[FRAME_SAMPLES];
+    for (int i = 0; i < FRAME_SAMPLES; i++) {
+      float v = frame[i];
+      int gi = f * FRAME_SAMPLES + i;
+      if (gi < 480) { float tt = (float)gi / 480.f; v *= 0.5f - 0.5f * cosf(3.14159265f * tt); }
+      if (v > 1.f) v = 1.f;
+      if (v < -1.f) v = -1.f;
+      pcm16[i] = (int16_t)(v * 32767.f);
+    }
+    printf("HEX %d ", f);
+    for (int i = 0; i < FRAME_SAMPLES; i++) printf("%04x", (uint16_t)pcm16[i]);
+    printf("\n");
+    fflush(stdout);
+  }
+  if (kMaxFrames > 0) printf("PCM_DONE\n");
+  printf("done\n");
+}
