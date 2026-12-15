@@ -161,16 +161,6 @@ static inline uint32_t f32_to_bits(float f) {
 #endif
 }
 
-// Bring a future weight cache line into L1 while the current one is computed.
-static inline void mem_prefetch(const void* p) {
-#ifdef ESP_PLATFORM
-  uint32_t tmp;
-  __asm__ __volatile__("l32i %0, %1, 0" : "=r"(tmp) : "r"(p));
-#else
-  (void)p;
-#endif
-}
-
 // Fast path for normal fp16 values (exponent 1..30); exact original handling
 // for zero/subnormal/Inf/NaN in the slow path.
 static inline float f16_slow(uint16_t h) {
@@ -1630,7 +1620,7 @@ struct MimiModel {
     tr_qkv    = a; a += 16 * 3 * MIMI_D;        // 6144
     tr_ff     = a; a += 16 * MIMI_FF;           // 6144 (also attention score scratch)
     kvf       = a; a += KV_BUF_FLOATS;          // 17152
-    up        = kvf;                             // shares kvf (4096..8191 used by upsample)
+    up        = kvf;                             // upsample output shares kvf (consumed before attention)
     // conv scratch overlay (same memory as transformer scratch, used after it)
     wb = arena;                                  // 2 x 24576 weight unpack buffers
     xw = arena + 2 * 24576;                      // 2 x 2304 input windows
