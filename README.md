@@ -25,7 +25,7 @@ afplay esp32_i_finished_the_work_go_ahead.wav
 | https://github.com/user-attachments/assets/47f35c78-dddb-4a55-8062-5399e2bab552 | https://github.com/user-attachments/assets/f2f317f1-0465-43d9-a68c-00e0ea5522d5 | https://github.com/user-attachments/assets/9d39c9ed-cc66-4ae7-8eee-57ad7ab487a2 |
 | https://github.com/user-attachments/assets/a3399dcf-c707-4af0-90b8-ac22bfb5e587 | https://github.com/user-attachments/assets/f5668986-a5f7-4d82-8f94-3289205979d5 |  |
 
-> 🚀 **Performance (optimized engine):** generation now takes **~19–24 s per phrase** on the ESP32-S3 (e.g. “Lunch is on me today!”: 19.3 s for 21 frames / 1.68 s audio), down from ~163–210 s in the initial port — about **8.5× faster** (~0.09× real time, ~0.66–1.0 s per 80 ms frame). Player clips were generated on-device with the optimized engine.
+> 🚀 **Performance (optimized engine):** generation now takes **~14–17 s per phrase** on the ESP32-S3 (measured on-device: 14.0 s for “Lunch is on me today!” / 21 frames / 1.68 s audio; 14.8 s for “The cat is plotting again!” / 22 frames), down from ~163–210 s in the initial port — about **12× faster** (~0.12× real time, ~0.45–0.70 s per 80 ms frame). Player clips were generated on-device with the optimized engine.
 
 ## 🚀 Quick start
 
@@ -44,7 +44,7 @@ esptool --port /dev/tty.usbmodem* --baud 921600 write_flash \
   0x300000 model.q8.gguf
 ```
 
-⚡ The optimized ESP32-S3 engine runs at roughly **0.09× real time** (~0.66–1.0 s per 80 ms frame): still an offline/demo port rather than a live voice assistant, but ~8.5× faster than the initial port.
+⚡ The optimized ESP32-S3 engine runs at roughly **0.12× real time** (~0.45–0.70 s per 80 ms frame): still an offline/demo port rather than a live voice assistant, but ~12× faster than the initial port.
 
 ## 📁 Layout
 
