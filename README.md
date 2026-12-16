@@ -20,30 +20,10 @@ All clips are 24 kHz mono 16-bit and were generated on-device with the optimized
 afplay esp32_i_finished_the_work_go_ahead.wav
 ```
 
-### ▶️ I finished the work! Go ahead!
-**2.08 s audio · generated in ~24 s on ESP32-S3**
-
-https://github.com/user-attachments/assets/114c43e5-58a1-44ff-827a-4317ecae1b14
-
-### ▶️ The coffee is ready!
-**1.84 s audio · generated in ~21 s on ESP32-S3**
-
-https://github.com/user-attachments/assets/6a866092-0164-4008-a419-afd80cf6ca21
-
-### ▶️ Oops, wrong button!
-**1.84 s audio · generated in ~21 s on ESP32-S3**
-
-https://github.com/user-attachments/assets/8aee0c17-2f86-467b-806d-599513492026
-
-### ▶️ The cat is plotting again!
-**1.76 s audio · generated in ~21 s on ESP32-S3**
-
-https://github.com/user-attachments/assets/ef0d23f8-30f3-4767-818d-3305a18b17fa
-
-### ▶️ Lunch is on me today!
-**1.68 s audio · generated in ~19 s on ESP32-S3**
-
-https://github.com/user-attachments/assets/54e348b8-e30b-4ab8-ae76-72ab196eaf5a
+|  |  |  |
+|:---:|:---:|:---:|
+| https://github.com/user-attachments/assets/47f35c78-dddb-4a55-8062-5399e2bab552 | https://github.com/user-attachments/assets/f2f317f1-0465-43d9-a68c-00e0ea5522d5 | https://github.com/user-attachments/assets/9d39c9ed-cc66-4ae7-8eee-57ad7ab487a2 |
+| https://github.com/user-attachments/assets/a3399dcf-c707-4af0-90b8-ac22bfb5e587 | https://github.com/user-attachments/assets/f5668986-a5f7-4d82-8f94-3289205979d5 |  |
 
 > 🚀 **Performance (optimized engine):** generation now takes **~19–24 s per phrase** on the ESP32-S3 (e.g. “Lunch is on me today!”: 19.3 s for 21 frames / 1.68 s audio), down from ~163–210 s in the initial port — about **8.5× faster** (~0.09× real time, ~0.66–1.0 s per 80 ms frame). Player clips were generated on-device with the optimized engine.
 
