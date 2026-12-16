@@ -552,13 +552,20 @@ static const Tensor* gguf_t(const Gguf& g, const char* name) {
 // ---------------------------------------------------------------------------
 // basic kernels
 // ---------------------------------------------------------------------------
-static void linear_bf16(float* y, const uint8_t* w, const uint8_t* bias,
-                        const float* x, int in, int out) {
+struct LinBf16Ctx { float* y; const uint8_t* w; const uint8_t* bias; const float* x; int in; };
+
+static void linear_bf16_range(void* p, int o_begin, int o_end) {
+  LinBf16Ctx* c = (LinBf16Ctx*)p;
+  float* y = c->y;
+  const uint8_t* w = c->w;
+  const uint8_t* bias = c->bias;
+  const float* x = c->x;
+  int in = c->in;
   // Four output rows at a time so four independent FMA chains hide the
   // ~10 cycle madd.s latency of the ESP32-S3 FPU. Summation order per output
   // is unchanged (i ascending, bias added last), so results are bit-identical.
-  int o = 0;
-  for (; o + 4 <= out; o += 4) {
+  int o = o_begin;
+  for (; o + 4 <= o_end; o += 4) {
     const uint8_t* r0 = w + (size_t)(o + 0) * in * 2;
     const uint8_t* r1 = w + (size_t)(o + 1) * in * 2;
     const uint8_t* r2 = w + (size_t)(o + 2) * in * 2;
@@ -579,13 +586,19 @@ static void linear_bf16(float* y, const uint8_t* w, const uint8_t* bias,
     }
     y[o + 0] = a0; y[o + 1] = a1; y[o + 2] = a2; y[o + 3] = a3;
   }
-  for (; o < out; o++) {
+  for (; o < o_end; o++) {
     const uint8_t* row = w + (size_t)o * in * 2;
     float acc = 0.f;
     for (int i = 0; i < in; i++) acc += bf16_at(row + 2 * i) * x[i];
     if (bias) acc += bf16_at(bias + 2 * o);
     y[o] = acc;
   }
+}
+
+static void linear_bf16(float* y, const uint8_t* w, const uint8_t* bias,
+                        const float* x, int in, int out) {
+  LinBf16Ctx c{y, w, bias, x, in};
+  run_parallel_range(0, out, linear_bf16_range, &c);
 }
 
 // q8_0: blocks of 34 bytes (f16 scale + 32 int8), row length in must be multiple of 32.
@@ -921,6 +934,16 @@ static inline float gelu_erf(float x) {
   return 0.5f * x * (1.f + fast_erff(x * 0.7071067811865475f));
 }
 static inline float silu_f(float x) { return x / (1.f + fast_expf(-x)); }
+
+struct GeluJob { float* x; };
+static void gelu_range_fn(void* p, int b, int e) {
+  float* x = ((GeluJob*)p)->x;
+  for (int i = b; i < e; i++) x[i] = gelu_erf(x[i]);
+}
+static void gelu_inplace_parallel(float* x, int n) {
+  GeluJob j{x};
+  run_parallel_range(0, n, gelu_range_fn, &j);
+}
 
 static void vec_add(float* dst, const float* a, const float* b, int n) {
   for (int i = 0; i < n; i++) dst[i] = a[i] + b[i];
@@ -1330,9 +1353,13 @@ struct FlowModel {
     float* att = ffh + 32 * FF;                         // T*D
     float* scores = att + 32 * D;                       // MAX_SEQ
     memcpy(x, xin, sizeof(float) * T * D);
-    // inv freqs for RoPE (head dim 64, max period 10000)
-    float invf[HD / 2];
-    for (int i = 0; i < HD / 2; i++) invf[i] = 1.f / powf(10000.f, (float)i / (float)(HD / 2));
+    // inv freqs for RoPE (head dim 64, max period 10000), computed once
+    static float invf[HD / 2];
+    static bool invf_init = false;
+    if (!invf_init) {
+      for (int i = 0; i < HD / 2; i++) invf[i] = 1.f / powf(10000.f, (float)i / (float)(HD / 2));
+      invf_init = true;
+    }
     const float inv_sqrt_d = 1.f / sqrtf((float)HD);
     uint16_t* K = kv; // layout [layer][2][MAX_SEQ][D]
     for (int l = 0; l < NL; l++) {
@@ -1401,16 +1428,7 @@ struct FlowModel {
       // ffn
       for (int t = 0; t < T; t++) layernorm(norm + t * D, x + t * D, ly.norm2_w, ly.norm2_b, D, 1e-5f);
       linear_q8_batch(ffh, ly.lin1, norm, D, FF, T);
-      {
-        int n = T * FF;
-        int i = 0;
-        for (; i + 4 <= n; i += 4) {
-          float x0 = ffh[i], x1 = ffh[i + 1], x2 = ffh[i + 2], x3 = ffh[i + 3];
-          ffh[i] = gelu_erf(x0); ffh[i + 1] = gelu_erf(x1);
-          ffh[i + 2] = gelu_erf(x2); ffh[i + 3] = gelu_erf(x3);
-        }
-        for (; i < n; i++) ffh[i] = gelu_erf(ffh[i]);
-      }
+      gelu_inplace_parallel(ffh, T * FF);
       linear_q8_batch(norm, ly.lin2, ffh, FF, D, T);
       for (int t = 0; t < T; t++)
         for (int i = 0; i < D; i++) x[t * D + i] += norm[t * D + i];
@@ -2221,11 +2239,37 @@ struct MimiModel {
     }
   }
 
+  struct GeluTmJob { const float* src; float* dst; };
+  static void gelu_tm_range(void* p, int i_begin, int i_end) {
+    GeluTmJob* j = (GeluTmJob*)p;
+    const int T = 16;
+    for (int i = i_begin; i < i_end; i++) {
+      for (int t = 0; t < T; t += 4) {
+        float x0 = j->src[(t + 0) * MIMI_FF + i];
+        float x1 = j->src[(t + 1) * MIMI_FF + i];
+        float x2 = j->src[(t + 2) * MIMI_FF + i];
+        float x3 = j->src[(t + 3) * MIMI_FF + i];
+        j->dst[i * T + t + 0] = gelu_erf(x0);
+        j->dst[i * T + t + 1] = gelu_erf(x1);
+        j->dst[i * T + t + 2] = gelu_erf(x2);
+        j->dst[i * T + t + 3] = gelu_erf(x3);
+      }
+    }
+  }
+
   void transformer_forward(float* x) { // x [16][MIMI_D], in/out
     const int T = 16;
     const int base = abs_off;
     const float inv_sqrt_d = 1.f / sqrtf((float)MIMI_HD);
     uint16_t* Kbase = kv;
+    // RoPE angles depend only on position: compute once for all 12 layers.
+    float rope_cs[16 * (MIMI_HD / 2)], rope_sn[16 * (MIMI_HD / 2)];
+    for (int t = 0; t < T; t++) {
+      int p = base + t;
+      for (int i = 0; i < MIMI_HD / 2; i++)
+        fast_sincosf((float)p * invf[i], &rope_sn[t * (MIMI_HD / 2) + i],
+                     &rope_cs[t * (MIMI_HD / 2) + i]);
+    }
     for (int l = 0; l < MIMI_NL; l++) {
       TLayer& ly = tl[l];
       // norm1 -> time-major [128][16] for the batched projection
@@ -2236,11 +2280,8 @@ struct MimiModel {
       uint16_t* vc = Kbase + ((size_t)l * 2 + 1) * MIMI_CAP * MIMI_D;
       for (int t = 0; t < T; t++) {
         int p = base + t;
-        float cs[MIMI_HD / 2], sn[MIMI_HD / 2];
-        for (int i = 0; i < MIMI_HD / 2; i++) {
-          float a = (float)p * invf[i];
-          fast_sincosf(a, &sn[i], &cs[i]);
-        }
+        const float* cs = rope_cs + t * (MIMI_HD / 2);
+        const float* sn = rope_sn + t * (MIMI_HD / 2);
         float* row = tr_qkv + t * (3 * MIMI_D);
         for (int h = 0; h < MIMI_HEADS; h++) {
           float* q = row + h * MIMI_HD;
@@ -2288,18 +2329,7 @@ struct MimiModel {
       for (int t = 0; t < T; t++)
         layernorm_t(tr_norm_t, T, t, x + t * MIMI_D, ly.n2w, ly.n2b, MIMI_D, 1e-5f);
       linear_bf16_batch16_tm(tr_ff, ly.l1, nullptr, tr_norm_t, MIMI_D, MIMI_FF);
-      for (int i = 0; i < MIMI_FF; i++) {
-        for (int t = 0; t < T; t += 4) {
-          float x0 = tr_ff[(t + 0) * MIMI_FF + i];
-          float x1 = tr_ff[(t + 1) * MIMI_FF + i];
-          float x2 = tr_ff[(t + 2) * MIMI_FF + i];
-          float x3 = tr_ff[(t + 3) * MIMI_FF + i];
-          tr_norm_t[i * T + t + 0] = gelu_erf(x0);
-          tr_norm_t[i * T + t + 1] = gelu_erf(x1);
-          tr_norm_t[i * T + t + 2] = gelu_erf(x2);
-          tr_norm_t[i * T + t + 3] = gelu_erf(x3);
-        }
-      }
+      { GeluTmJob gj{tr_ff, tr_norm_t}; run_parallel_range(0, MIMI_FF, gelu_tm_range, &gj); }
       linear_bf16_batch16_tm(tr_ff, ly.l2, nullptr, tr_norm_t, MIMI_FF, MIMI_D);
       for (int t = 0; t < T; t++)
         for (int i = 0; i < MIMI_D; i++)
