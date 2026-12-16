@@ -4,6 +4,7 @@
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "driver/i2s_std.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
@@ -22,6 +23,119 @@ void phonon_trace(const char* fmt, ...) {
 
 static constexpr uint32_t kModelSize = 11505152;
 static constexpr int kMaxFrames = 0; // unused, frame budget from tokens
+
+// MAX98357A I2S speaker wiring (BCLK / LRC / DIN)
+static constexpr gpio_num_t kI2sBclkGpio = GPIO_NUM_7;
+static constexpr gpio_num_t kI2sLrcGpio  = GPIO_NUM_6;
+static constexpr gpio_num_t kI2sDinGpio  = GPIO_NUM_5;
+static i2s_chan_handle_t s_i2s_tx = nullptr;
+
+static esp_err_t speaker_init(void) {
+  if (s_i2s_tx) return ESP_OK;
+  i2s_chan_config_t chan_cfg = {};
+  chan_cfg.id = I2S_NUM_0;
+  chan_cfg.role = I2S_ROLE_MASTER;
+  chan_cfg.dma_desc_num = 6;
+  chan_cfg.dma_frame_num = 240;
+  chan_cfg.auto_clear_after_cb = true;
+  esp_err_t err = i2s_new_channel(&chan_cfg, &s_i2s_tx, nullptr);
+  if (err != ESP_OK) return err;
+
+  i2s_std_config_t std_cfg = {};
+  std_cfg.clk_cfg.sample_rate_hz = SAMPLE_RATE;
+  std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
+  std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+  std_cfg.clk_cfg.bclk_div = 8;
+  std_cfg.slot_cfg.data_bit_width = I2S_DATA_BIT_WIDTH_16BIT;
+  std_cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO;
+  std_cfg.slot_cfg.slot_mode = I2S_SLOT_MODE_STEREO;
+  std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+  std_cfg.slot_cfg.ws_width = 16;
+  std_cfg.slot_cfg.ws_pol = false;
+  std_cfg.slot_cfg.bit_shift = true;
+  std_cfg.slot_cfg.left_align = true;
+  std_cfg.slot_cfg.big_endian = false;
+  std_cfg.slot_cfg.bit_order_lsb = false;
+  std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+  std_cfg.gpio_cfg.bclk = kI2sBclkGpio;
+  std_cfg.gpio_cfg.ws = kI2sLrcGpio;
+  std_cfg.gpio_cfg.dout = kI2sDinGpio;
+  std_cfg.gpio_cfg.din = I2S_GPIO_UNUSED;
+  std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
+  std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
+  std_cfg.gpio_cfg.invert_flags.ws_inv = false;
+
+  err = i2s_channel_init_std_mode(s_i2s_tx, &std_cfg);
+  if (err != ESP_OK) {
+    i2s_del_channel(s_i2s_tx);
+    s_i2s_tx = nullptr;
+  }
+  return err;
+}
+
+// Play 24 kHz mono int16 PCM through MAX98357A; each sample is duplicated on
+// left and right slots so either channel selection / mixed mode works.
+static void speaker_play(const int16_t* pcm, int samples) {
+  printf("[audio] starting I2S playback: %d samples (%.2f s), BCLK=GPIO%d LRC=GPIO%d DIN=GPIO%d\n",
+         samples, (float)samples / (float)SAMPLE_RATE,
+         (int)kI2sBclkGpio, (int)kI2sLrcGpio, (int)kI2sDinGpio);
+  fflush(stdout);
+  esp_err_t err = speaker_init();
+  if (err != ESP_OK) {
+    printf("[audio] I2S init failed: %s\n", esp_err_to_name(err));
+    return;
+  }
+  err = i2s_channel_enable(s_i2s_tx);
+  if (err != ESP_OK) {
+    printf("[audio] I2S enable failed: %s\n", esp_err_to_name(err));
+    i2s_del_channel(s_i2s_tx);
+    s_i2s_tx = nullptr;
+    return;
+  }
+  static int16_t stereo_buf[256 * 2];
+  int64_t t0 = esp_timer_get_time();
+  int off = 0;
+  bool ok = true;
+  while (off < samples) {
+    int n = samples - off;
+    if (n > 256) n = 256;
+    for (int i = 0; i < n; i++) {
+      int16_t s = pcm[off + i];
+      stereo_buf[2 * i] = s;
+      stereo_buf[2 * i + 1] = s;
+    }
+    size_t to_write = (size_t)n * 4;
+    size_t sent = 0;
+    while (sent < to_write) {
+      size_t w = 0;
+      esp_err_t we = i2s_channel_write(s_i2s_tx, (const uint8_t*)stereo_buf + sent,
+                                       to_write - sent, &w, 1000);
+      if (we != ESP_OK || w == 0) {
+        printf("[audio] I2S write failed: %s at byte %u\n", esp_err_to_name(we), (unsigned)sent);
+        ok = false;
+        break;
+      }
+      sent += w;
+    }
+    if (!ok) break;
+    off += n;
+  }
+  if (ok) {
+    // Flush pending DMA buffers with silence so the tail is not truncated.
+    memset(stereo_buf, 0, sizeof(stereo_buf));
+    for (int k = 0; k < 8; k++) {
+      size_t w = 0;
+      if (i2s_channel_write(s_i2s_tx, stereo_buf, sizeof(stereo_buf), &w, 1000) != ESP_OK)
+        break;
+    }
+  }
+  i2s_channel_disable(s_i2s_tx);
+  i2s_del_channel(s_i2s_tx);
+  s_i2s_tx = nullptr;
+  printf("[audio] playback %s in %lld ms\n", ok ? "done" : "failed",
+         (long long)((esp_timer_get_time() - t0) / 1000));
+  fflush(stdout);
+}
 
 extern "C" void app_main(void) {
   vTaskDelay(pdMS_TO_TICKS(500));
@@ -122,5 +236,6 @@ extern "C" void app_main(void) {
       printf("pcm partition not found\n");
     }
   }
+  if (stored > 0) speaker_play(pcm_store, stored);
   printf("done\n");
 }

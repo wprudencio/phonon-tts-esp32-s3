@@ -46,6 +46,20 @@ esptool --port /dev/tty.usbmodem* --baud 921600 write_flash \
 
 ⚡ The optimized ESP32-S3 engine runs at roughly **0.12× real time** (~0.45–0.70 s per 80 ms frame): still an offline/demo port rather than a live voice assistant, but ~12× faster than the initial port.
 
+## 🔊 Speaker output (MAX98357A I2S)
+
+The ESP-IDF app plays each generated phrase through an external **MAX98357A** I2S amplifier after synthesis:
+
+| MAX98357A | ESP32-S3 |
+|---|---|
+| BCLK | GPIO7 |
+| LRC (WS) | GPIO6 |
+| DIN | GPIO5 |
+| VIN | 5V |
+| GND | GND |
+
+Audio is 24 kHz mono 16-bit, sent as stereo I2S with the same sample on left and right so any `SD_MODE` channel setting works. The `SD_MODE` pin can stay at its default; no MCLK is required. Pin assignments are constants at the top of `phonon_idf/main/main.cpp` if you wire to different GPIOs.
+
 ## 📁 Layout
 
 - `engine/` — portable C++ engine + host CLIs
