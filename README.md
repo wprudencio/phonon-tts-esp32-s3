@@ -22,8 +22,8 @@ afplay esp32_i_finished_the_work_go_ahead.wav
 
 |  |  |  |
 |:---:|:---:|:---:|
-| https://github.com/user-attachments/assets/19c22712-b683-49ea-9def-3f939afb3b52 | https://github.com/user-attachments/assets/380e4f5b-f7a9-4ef9-81d1-e5683da01254 | https://github.com/user-attachments/assets/3924bd92-6c6e-4628-8d5f-5a3c7269590f |
-| https://github.com/user-attachments/assets/f5589f45-28dd-40e9-8a63-80f80ca75596 | https://github.com/user-attachments/assets/eea0fa50-7341-47c2-b1f9-04b44545ccf7 |  |
+| https://github.com/user-attachments/assets/47f35c78-dddb-4a55-8062-5399e2bab552 | https://github.com/user-attachments/assets/f2f317f1-0465-43d9-a68c-00e0ea5522d5 | https://github.com/user-attachments/assets/9d39c9ed-cc66-4ae7-8eee-57ad7ab487a2 |
+| https://github.com/user-attachments/assets/a3399dcf-c707-4af0-90b8-ac22bfb5e587 | https://github.com/user-attachments/assets/f5668986-a5f7-4d82-8f94-3289205979d5 |  |
 
 > 🚀 **Performance (optimized engine):** generation now takes **~19–24 s per phrase** on the ESP32-S3 (e.g. “Lunch is on me today!”: 19.3 s for 21 frames / 1.68 s audio), down from ~163–210 s in the initial port — about **8.5× faster** (~0.09× real time, ~0.66–1.0 s per 80 ms frame). Player clips were generated on-device with the optimized engine.
 
