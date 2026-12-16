@@ -2062,16 +2062,61 @@ struct MimiModel {
     int nb = (T + j.bs - 1) / j.bs;
 #ifdef ESP_PLATFORM
     j.pie = false;
-    if (nb > 1 && (inC & 7) == 0 &&
+    if ((inC & 7) == 0 &&
         (long long)outC * inC * K <= 24576 && outC >= 8 && outC <= 256 &&
-        K * inC >= 32 && inC * (j.bs + K - 1) <= 4096) {
-      j.pie = true;
-      j.panel[0] = (int16_t*)arena;
-      j.panel[1] = (int16_t*)(arena + 12288);
-      j.winv[0] = arena + 28672;
-      j.winv[1] = arena + 28672 + 256;
-      j.xq[0] = (int16_t*)(arena + 24576);
-      j.xq[1] = (int16_t*)(arena + 24576 + 2048);
+        K * inC >= 32) {
+      // Pick the smallest even block count whose time blocks fit the
+      // 7808-float per-thread window/xq buffers (balanced across both cores).
+      int best_bs = 0, best_nb = 0;
+      for (int pass = 0; pass < 2 && !best_bs; pass++) {
+        for (int nbt = 2; nbt <= 64; nbt++) {
+          if ((pass == 0) != ((nbt & 1) == 0)) continue;
+          if (T < nbt) break;
+          int bs = (T + nbt - 1) / nbt;
+          if (bs <= 0) continue;
+          if ((long long)(bs + K - 1) * inC > 7808) continue;
+          int nb_eff = (T + bs - 1) / bs;
+          if (nb_eff < 2) continue;
+          best_bs = bs; best_nb = nb_eff;
+          break;
+        }
+      }
+      if (best_bs) {
+        j.pie = true;
+        j.bs = best_bs;
+        nb = best_nb;
+        j.panel[0] = (int16_t*)arena;
+        j.panel[1] = (int16_t*)(arena + 12288);
+        j.xw[0] = arena + 24576;
+        j.xw[1] = arena + 32384;
+        j.xq[0] = (int16_t*)(arena + 40192);
+        j.xq[1] = (int16_t*)(arena + 44096);
+        j.winv[0] = arena + 48000;
+        j.winv[1] = arena + 48256;
+      }
+    }
+    if (!j.pie && T >= 32) {
+      // Larger balanced time blocks for scalar conv1d layers too.
+      int best_bs = 0, best_nb = 0;
+      for (int pass = 0; pass < 2 && !best_bs; pass++) {
+        for (int nbt = 2; nbt <= 64; nbt++) {
+          if ((pass == 0) != ((nbt & 1) == 0)) continue;
+          if (T < nbt) break;
+          int bs = (T + nbt - 1) / nbt;
+          if (bs <= 0) continue;
+          if ((long long)(bs + K - 1) * inC > 7808) continue;
+          int nb_eff = (T + bs - 1) / bs;
+          if (nb_eff < 2) continue;
+          best_bs = bs; best_nb = nb_eff;
+          break;
+        }
+      }
+      if (best_bs) {
+        j.bs = best_bs;
+        nb = best_nb;
+        j.xw[0] = arena + 24576;
+        j.xw[1] = arena + 32384;
+      }
     }
 #endif
     if (nb <= 1) {
