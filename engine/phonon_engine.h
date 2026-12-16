@@ -754,6 +754,37 @@ static void linear_bf16_batch(float* y, const uint8_t* w, const uint8_t* bias,
 // Two 8-accumulator passes per output row keep all accumulators in FP registers
 // (the old 16-accumulator version spilled them to the stack); the weight row is
 // small enough to hit cache on the second pass. Accumulation order is unchanged.
+static inline int16_t quantize_s16(float v, float scale) {
+  float s = v * scale;
+  int32_t i = (int32_t)(s + (s >= 0.f ? 0.5f : -0.5f));
+  if (i > 32767) i = 32767;
+  if (i < -32767) i = -32767;
+  return (int16_t)i;
+}
+
+#ifdef ESP_PLATFORM
+// ACCX accumulates the 8 lane products of two int16 vectors into one 40-bit
+// scalar; two hardware conversions from the low/high halves avoid libgcc's
+// slow 64-bit float conversion.
+static inline float pie_dot_s16_f(const int16_t* wp, const int16_t* ap, int n) {
+  uint32_t lo = 0, hi = 0;
+  int cnt = n >> 3;
+  __asm__ __volatile__(
+    "ee.zero.accx\n"
+    "loop %2, 1f\n"
+    "ee.vld.128.ip q0, %0, 16\n"
+    "ee.vld.128.ip q1, %1, 16\n"
+    "ee.vmulas.s16.accx q0, q1\n"
+    "1:\n"
+    "rur.accx_0 %3\n"
+    "rur.accx_1 %4\n"
+    : "+r"(wp), "+r"(ap), "+r"(cnt), "=r"(lo), "=r"(hi)
+    : : "memory");
+  int32_t hs = (int32_t)(int8_t)(hi & 0xffu);
+  return (float)lo + (float)hs * 4294967296.0f;
+}
+#endif
+
 struct Lin16TmCtx { float* y; const uint8_t* w; const uint8_t* bias; const float* x; int in, out; };
 
 #ifdef ESP_PLATFORM
@@ -1231,8 +1262,8 @@ struct FlowModel {
     kv = (uint16_t*)PHONON_MALLOC((size_t)NL * 2 * MAX_SEQ * D * sizeof(uint16_t));
     if (!kv) return false;
     memset(kv, 0, (size_t)NL * 2 * MAX_SEQ * D * sizeof(uint16_t));
-    // scratch: max batch 64: x 64*D, norm 64*D, qkv 64*768, h 64*FF, attn 64*D, score 512, plus misc
-    scratch_floats = 32 * D + 32 * D + 32 * (3 * D) + 32 * FF + 32 * D + MAX_SEQ + 2048;
+    // scratch: max batch 32: norm/att alias 32*D, qkv 32*3D, ffh 32*FF, scores MAX_SEQ, misc
+    scratch_floats = 32 * D + 32 * (3 * D) + 32 * FF + MAX_SEQ + 2048;
     scratch = (float*)PHONON_MALLOC(sizeof(float) * scratch_floats);
     if (!scratch) return false;
     out_norm_scratch = (float*)PHONON_MALLOC(sizeof(float) * D);
@@ -1346,13 +1377,12 @@ struct FlowModel {
   // Transformer forward for T rows at [base_pos..base_pos+T-1]; x is [T][D] in/out (modified).
   void transformer_forward(float* xin, int T) {
     const int base_pos = pos;
-    float* x = scratch;                                 // T*D
-    float* norm = x + 32 * D;                           // T*D
-    float* qkv = norm + 32 * D;                         // T*3D
-    float* ffh = qkv + 32 * (3 * D);                    // T*FF
-    float* att = ffh + 32 * FF;                         // T*D
-    float* scores = att + 32 * D;                       // MAX_SEQ
-    memcpy(x, xin, sizeof(float) * T * D);
+    float* x = xin;                                     // in-place residual stream [T][D]
+    float* norm = scratch;                              // 32*D (also attention output buffer)
+    float* qkv = norm + 32 * D;                         // 32*3D
+    float* ffh = qkv + 32 * (3 * D);                    // 32*FF (also out_proj temp)
+    float* att = norm;                                  // aliases norm: attention output, then FFN norm
+    float* scores = ffh + 32 * FF;                      // MAX_SEQ
     // inv freqs for RoPE (head dim 64, max period 10000), computed once
     static float invf[HD / 2];
     static bool invf_init = false;
@@ -1420,10 +1450,10 @@ struct FlowModel {
           }
         }
       }
-      // out_proj, batched over T (reuse norm buffer as temporary output)
-      linear_q8_batch(norm, ly.out_proj, att, D, D, T);
+      // out_proj, batched over T (write into ffh; att/norm are aliased)
+      linear_q8_batch(ffh, ly.out_proj, att, D, D, T);
       for (int t = 0; t < T; t++)
-        for (int i = 0; i < D; i++) x[t * D + i] += norm[t * D + i];
+        for (int i = 0; i < D; i++) x[t * D + i] += ffh[t * D + i];
       PTR("layer %d att last %.5f %.5f %.5f", l, x[(T-1)*D], x[(T-1)*D+1], x[(T-1)*D+2]);
       // ffn
       for (int t = 0; t < T; t++) layernorm(norm + t * D, x + t * D, ly.norm2_w, ly.norm2_b, D, 1e-5f);
@@ -1434,7 +1464,6 @@ struct FlowModel {
         for (int i = 0; i < D; i++) x[t * D + i] += norm[t * D + i];
       PTR("layer %d ff last %.5f %.5f %.5f", l, x[(T-1)*D], x[(T-1)*D+1], x[(T-1)*D+2]);
     }
-    memcpy(xin, x, sizeof(float) * T * D);
     pos = base_pos + T;
   }
 
@@ -1550,6 +1579,15 @@ struct MimiModel {
   float* tr_x; float* tr_norm_t; float* tr_qkv; float* tr_ff;
   float* kvf; // per-head union window: K transposed [HD][KT_STRIDE] then reused for V [len][HD]
   float* up;
+#ifdef ESP_PLATFORM
+  // Prequantized int16 transformer projection weights + per-output-row inv scales.
+  int16_t* qw = nullptr;
+  float* qw_inv = nullptr;
+  struct QProj { const int16_t* w; const float* inv; int in, out; };
+  QProj qp[MIMI_NL][4];
+  int16_t* aq_tr = nullptr; // internal SRAM quantized activations [16][in]
+  float aq_tr_inv[16];
+#endif
   float* P; float* Q; float* R;
   float* wb; // internal SRAM weight block buffer (24576 floats)
   float* xw; // internal SRAM conv input window
@@ -1643,12 +1681,65 @@ struct MimiModel {
     wb = arena;                                  // 2 x 24576 weight unpack buffers
     xw = arena + 2 * 24576;                      // 2 x 2304 input windows (TB=32 for inC<=64, else 16)
     wf = arena + 2 * 24576 + 2 * 2304;           // 2 x 512 unpacked weight rows
-    P = alloc_f(65536);
-    Q = alloc_f(32768);
-    R = alloc_f(32768);
+    P = alloc_f(61440);   // max: convtr3 output 32 x 1920
+    Q = alloc_f(30720);   // max: res2b / convtr2 output 64 x 480
+    R = alloc_f(30720);   // max: res3a output 16 x 1920
     if (!prev_init || !prev_res1a || !prev_res2a || !prev_res3a || !prev_final ||
         !part_up || !part_c1 || !part_c2 || !part_c3 ||
         !arena || !P || !Q || !R) return false;
+#ifdef ESP_PLATFORM
+    {
+      const size_t layer_elems = 384 * 128 + 128 * 128 + 384 * 128 + 128 * 384; // 163840
+      const size_t layer_rows = 384 + 128 + 384 + 128; // 1024
+      qw = (int16_t*)heap_caps_aligned_alloc(16, (size_t)MIMI_NL * layer_elems * sizeof(int16_t),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      qw_inv = (float*)PHONON_MALLOC((size_t)MIMI_NL * layer_rows * sizeof(float));
+      aq_tr = (int16_t*)heap_caps_aligned_alloc(16, 16 * 512 * sizeof(int16_t),
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (!qw || !qw_inv || !aq_tr) return false;
+      size_t eoff = 0, roff = 0;
+      for (int l = 0; l < MIMI_NL; l++) {
+        TLayer& ly = tl[l];
+        const uint8_t* srcs[4] = {ly.inp, ly.outp, ly.l1, ly.l2};
+        int ins[4] = {128, 128, 128, 384};
+        int outs[4] = {384, 128, 384, 128};
+        for (int k = 0; k < 4; k++) {
+          qp[l][k].w = qw + eoff;
+          qp[l][k].inv = qw_inv + roff;
+          qp[l][k].in = ins[k];
+          qp[l][k].out = outs[k];
+          eoff += (size_t)ins[k] * outs[k];
+          roff += (size_t)outs[k];
+        }
+      }
+      // quantize all matrices using both cores (worker already started)
+      for (int l = 0; l < MIMI_NL; l++) {
+        const uint8_t* srcs[4] = {tl[l].inp, tl[l].outp, tl[l].l1, tl[l].l2};
+        for (int k = 0; k < 4; k++) {
+          struct QCtx { const uint8_t* src; int16_t* dst; float* inv; int in, out; };
+          QCtx qc{srcs[k], (int16_t*)qp[l][k].w, (float*)qp[l][k].inv, qp[l][k].in, qp[l][k].out};
+          static void (*qfn)(void*, int, int) = [](void* p, int o0, int o1) {
+            QCtx* c = (QCtx*)p;
+            for (int o = o0; o < o1; o++) {
+              const uint8_t* row = c->src + (size_t)o * c->in * 2;
+              uint16_t mbits = 0;
+              for (int i = 0; i < c->in; i++) {
+                uint16_t h = (uint16_t)(row[2 * i] | (row[2 * i + 1] << 8));
+                uint16_t a = h & 0x7fffu;
+                if (a > mbits) mbits = a;
+              }
+              float mx = bf16_val(mbits);
+              float scale = mx > 0.f ? 32767.f / mx : 0.f;
+              c->inv[o] = mx * (1.f / 32767.f);
+              int16_t* dst = c->dst + (size_t)o * c->in;
+              for (int i = 0; i < c->in; i++) dst[i] = quantize_s16(bf16_at(row + 2 * i), scale);
+            }
+          };
+          run_parallel_range(0, qc.out, qfn, &qc);
+        }
+      }
+    }
+#endif
     for (int i = 0; i < 32; i++) invf[i] = 1.f / powf(10000.f, (float)i / 32.f);
     reset();
     return true;
@@ -1662,6 +1753,11 @@ struct MimiModel {
     fr(arena); arena = nullptr;
     up = nullptr;
     fr(P); fr(Q); fr(R);
+#ifdef ESP_PLATFORM
+    if (qw) { PHONON_FREE(qw); qw = nullptr; }
+    if (qw_inv) { PHONON_FREE(qw_inv); qw_inv = nullptr; }
+    if (aq_tr) { PHONON_FREE(aq_tr); aq_tr = nullptr; }
+#endif
   }
 
   void reset() {
@@ -2269,6 +2365,47 @@ struct MimiModel {
     run_parallel_range(0, 16, norm_t_range, &j);
   }
 
+#ifdef ESP_PLATFORM
+  struct QActCtx { const float* x; int in; int16_t* aq; float* inv; };
+  static void quant_act_range(void* p, int t0, int t1) {
+    QActCtx* c = (QActCtx*)p;
+    for (int t = t0; t < t1; t++) {
+      float mx = 0.f;
+      for (int i = 0; i < c->in; i++) {
+        float v = c->x[(size_t)i * 16 + t];
+        float a = v >= 0.f ? v : -v;
+        if (a > mx) mx = a;
+      }
+      float scale = mx > 0.f ? 32767.f / mx : 0.f;
+      c->inv[t] = mx * (1.f / 32767.f);
+      int16_t* dst = c->aq + (size_t)t * c->in;
+      for (int i = 0; i < c->in; i++)
+        dst[i] = quantize_s16(c->x[(size_t)i * 16 + t], scale);
+    }
+  }
+  struct QLinCtx {
+    float* y; const int16_t* wq; const float* winv;
+    const int16_t* aq; const float* aq_inv; int in, out;
+  };
+  static void linear_q16_range(void* p, int o0, int o1) {
+    QLinCtx* c = (QLinCtx*)p;
+    for (int o = o0; o < o1; o++) {
+      const int16_t* wr = c->wq + (size_t)o * c->in;
+      float wi = c->winv[o];
+      for (int t = 0; t < 16; t++) {
+        float d = pie_dot_s16_f(wr, c->aq + (size_t)t * c->in, c->in);
+        c->y[t * c->out + o] = d * (wi * c->aq_inv[t]);
+      }
+    }
+  }
+  void linear_q16_batch16_tm(float* y, const QProj& qp, const float* x) {
+    QActCtx qa{x, qp.in, aq_tr, aq_tr_inv};
+    run_parallel_range(0, 16, quant_act_range, &qa);
+    QLinCtx ql{y, qp.w, qp.inv, aq_tr, aq_tr_inv, qp.in, qp.out};
+    run_parallel_range(0, qp.out, linear_q16_range, &ql);
+  }
+#endif
+
   void transformer_forward(float* x) { // x [16][MIMI_D], in/out
     const int T = 16;
     const int base = abs_off;
@@ -2286,7 +2423,11 @@ struct MimiModel {
       TLayer& ly = tl[l];
       // norm1 -> time-major [128][16] for the batched projection
       norm_rows_parallel(x, ly.n1w, ly.n1b);
+#ifdef ESP_PLATFORM
+      linear_q16_batch16_tm(tr_qkv, qp[l][0], tr_norm_t);
+#else
       linear_bf16_batch16_tm(tr_qkv, ly.inp, nullptr, tr_norm_t, MIMI_D, 3 * MIMI_D);
+#endif
       uint16_t* kc = Kbase + ((size_t)l * 2 + 0) * MIMI_CAP * MIMI_D;
       uint16_t* vc = Kbase + ((size_t)l * 2 + 1) * MIMI_CAP * MIMI_D;
       for (int t = 0; t < T; t++) {
@@ -2333,14 +2474,26 @@ struct MimiModel {
         run_parallel_range(0, MIMI_HD / 8, attn_v_range, &vctx);
       }
       // attention output projection (input time-major [128][16] in tr_norm_t, output in tr_ff)
+#ifdef ESP_PLATFORM
+      linear_q16_batch16_tm(tr_ff, qp[l][1], tr_norm_t);
+#else
       linear_bf16_batch16_tm(tr_ff, ly.outp, nullptr, tr_norm_t, MIMI_D, MIMI_D);
+#endif
       for (int t = 0; t < T; t++)
         for (int i = 0; i < MIMI_D; i++)
           x[t * MIMI_D + i] += tr_ff[t * MIMI_D + i] * bf16_at(ly.ls1 + 2 * i);
       norm_rows_parallel(x, ly.n2w, ly.n2b);
+#ifdef ESP_PLATFORM
+      linear_q16_batch16_tm(tr_ff, qp[l][2], tr_norm_t);
+#else
       linear_bf16_batch16_tm(tr_ff, ly.l1, nullptr, tr_norm_t, MIMI_D, MIMI_FF);
+#endif
       { GeluTmJob gj{tr_ff, tr_norm_t}; run_parallel_range(0, MIMI_FF, gelu_tm_range, &gj); }
+#ifdef ESP_PLATFORM
+      linear_q16_batch16_tm(tr_ff, qp[l][3], tr_norm_t);
+#else
       linear_bf16_batch16_tm(tr_ff, ly.l2, nullptr, tr_norm_t, MIMI_FF, MIMI_D);
+#endif
       for (int t = 0; t < T; t++)
         for (int i = 0; i < MIMI_D; i++)
           x[t * MIMI_D + i] += tr_ff[t * MIMI_D + i] * bf16_at(ly.ls2 + 2 * i);
