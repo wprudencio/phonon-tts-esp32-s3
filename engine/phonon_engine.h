@@ -1641,7 +1641,7 @@ struct MimiModel {
     up        = kvf;                             // upsample output shares kvf (consumed before attention)
     // conv scratch overlay (same memory as transformer scratch, used after it)
     wb = arena;                                  // 2 x 24576 weight unpack buffers
-    xw = arena + 2 * 24576;                      // 2 x 2304 input windows
+    xw = arena + 2 * 24576;                      // 2 x 2304 input windows (TB=32 for inC<=64, else 16)
     wf = arena + 2 * 24576 + 2 * 2304;           // 2 x 512 unpacked weight rows
     P = alloc_f(65536);
     Q = alloc_f(32768);
@@ -1693,7 +1693,7 @@ struct MimiModel {
     const float* x; int inC, T, outC, K;
     const uint8_t* W; const uint8_t* bias;
     float* prev; float* y; bool add, elu_in;
-    int mid;
+    int mid; int bs;
     float* xw[2]; float* wf[2];
   };
 
@@ -1789,8 +1789,8 @@ struct MimiModel {
     Conv1dJob* j = (Conv1dJob*)p;
     int tid = (b0 >= j->mid) ? 1 : 0;
     for (int b = b0; b < b1; b++) {
-      int t0 = b * 16;
-      int tb = j->T - t0; if (tb > 16) tb = 16;
+      int t0 = b * j->bs;
+      int tb = j->T - t0; if (tb > j->bs) tb = j->bs;
       conv1d_do_block(j, t0, tb, tid, 0, j->outC);
     }
   }
@@ -1809,7 +1809,8 @@ struct MimiModel {
     j.add = add; j.elu_in = elu_in;
     j.xw[0] = xw; j.xw[1] = xw + 2304;
     j.wf[0] = wf; j.wf[1] = wf + 512;
-    int nb = (T + 15) / 16;
+    j.bs = (inC <= 64 && K <= 3) ? 32 : 16;
+    int nb = (T + j.bs - 1) / j.bs;
     if (nb <= 1) {
       // single block: split output channels; window build is cheap here
       j.mid = outC / 2;
@@ -2257,6 +2258,17 @@ struct MimiModel {
     }
   }
 
+  struct NormTJob { float* y; const float* x; const uint8_t* w; const uint8_t* b; };
+  static void norm_t_range(void* p, int t_begin, int t_end) {
+    NormTJob* j = (NormTJob*)p;
+    for (int t = t_begin; t < t_end; t++)
+      layernorm_t(j->y, 16, t, j->x + t * MIMI_D, j->w, j->b, MIMI_D, 1e-5f);
+  }
+  void norm_rows_parallel(const float* x, const uint8_t* w, const uint8_t* b) {
+    NormTJob j{tr_norm_t, x, w, b};
+    run_parallel_range(0, 16, norm_t_range, &j);
+  }
+
   void transformer_forward(float* x) { // x [16][MIMI_D], in/out
     const int T = 16;
     const int base = abs_off;
@@ -2273,8 +2285,7 @@ struct MimiModel {
     for (int l = 0; l < MIMI_NL; l++) {
       TLayer& ly = tl[l];
       // norm1 -> time-major [128][16] for the batched projection
-      for (int t = 0; t < T; t++)
-        layernorm_t(tr_norm_t, T, t, x + t * MIMI_D, ly.n1w, ly.n1b, MIMI_D, 1e-5f);
+      norm_rows_parallel(x, ly.n1w, ly.n1b);
       linear_bf16_batch16_tm(tr_qkv, ly.inp, nullptr, tr_norm_t, MIMI_D, 3 * MIMI_D);
       uint16_t* kc = Kbase + ((size_t)l * 2 + 0) * MIMI_CAP * MIMI_D;
       uint16_t* vc = Kbase + ((size_t)l * 2 + 1) * MIMI_CAP * MIMI_D;
@@ -2326,8 +2337,7 @@ struct MimiModel {
       for (int t = 0; t < T; t++)
         for (int i = 0; i < MIMI_D; i++)
           x[t * MIMI_D + i] += tr_ff[t * MIMI_D + i] * bf16_at(ly.ls1 + 2 * i);
-      for (int t = 0; t < T; t++)
-        layernorm_t(tr_norm_t, T, t, x + t * MIMI_D, ly.n2w, ly.n2b, MIMI_D, 1e-5f);
+      norm_rows_parallel(x, ly.n2w, ly.n2b);
       linear_bf16_batch16_tm(tr_ff, ly.l1, nullptr, tr_norm_t, MIMI_D, MIMI_FF);
       { GeluTmJob gj{tr_ff, tr_norm_t}; run_parallel_range(0, MIMI_FF, gelu_tm_range, &gj); }
       linear_bf16_batch16_tm(tr_ff, ly.l2, nullptr, tr_norm_t, MIMI_FF, MIMI_D);
