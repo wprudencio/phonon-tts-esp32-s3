@@ -5,6 +5,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "driver/i2s_std.h"
+#include "esp_adc/adc_oneshot.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
@@ -29,6 +30,52 @@ static constexpr gpio_num_t kI2sBclkGpio = GPIO_NUM_7;
 static constexpr gpio_num_t kI2sLrcGpio  = GPIO_NUM_6;
 static constexpr gpio_num_t kI2sDinGpio  = GPIO_NUM_5;
 static i2s_chan_handle_t s_i2s_tx = nullptr;
+
+// HW-233 potentiometer wiper on GPIO4 (ADC1 channel 3) controls playback volume.
+static constexpr adc_unit_t kVolumeAdcUnit = ADC_UNIT_1;
+static constexpr adc_channel_t kVolumeAdcChannel = ADC_CHANNEL_3;
+static adc_oneshot_unit_handle_t s_volume_adc = nullptr;
+static bool s_volume_adc_tried = false;
+
+static esp_err_t volume_init(void) {
+  if (s_volume_adc) return ESP_OK;
+  if (s_volume_adc_tried) return ESP_ERR_INVALID_STATE;
+  s_volume_adc_tried = true;
+  adc_oneshot_unit_init_cfg_t unit_cfg = {};
+  unit_cfg.unit_id = kVolumeAdcUnit;
+  esp_err_t err = adc_oneshot_new_unit(&unit_cfg, &s_volume_adc);
+  if (err != ESP_OK) return err;
+  adc_oneshot_chan_cfg_t chan_cfg = {};
+  chan_cfg.atten = ADC_ATTEN_DB_12;
+  chan_cfg.bitwidth = ADC_BITWIDTH_DEFAULT;
+  err = adc_oneshot_config_channel(s_volume_adc, kVolumeAdcChannel, &chan_cfg);
+  if (err != ESP_OK) {
+    adc_oneshot_del_unit(s_volume_adc);
+    s_volume_adc = nullptr;
+  }
+  return err;
+}
+
+// Returns perceptual gain 0..1 from the averaged wiper ADC value.
+static float volume_read_gain(int* raw_out) {
+  if (raw_out) *raw_out = 0;
+  if (!s_volume_adc) return 1.0f;
+  int sum = 0, cnt = 0;
+  for (int i = 0; i < 4; i++) {
+    int raw = 0;
+    if (adc_oneshot_read(s_volume_adc, kVolumeAdcChannel, &raw) == ESP_OK) {
+      sum += raw;
+      cnt++;
+    }
+  }
+  if (!cnt) return 1.0f;
+  int avg = sum / cnt;
+  if (raw_out) *raw_out = avg;
+  float x = (float)avg / 4095.0f;
+  if (x < 0.01f) x = 0.0f;
+  if (x > 0.99f) x = 1.0f;
+  return x * x;
+}
 
 static esp_err_t speaker_init(void) {
   if (s_i2s_tx) return ESP_OK;
@@ -92,15 +139,32 @@ static void speaker_play(const int16_t* pcm, int samples) {
     s_i2s_tx = nullptr;
     return;
   }
+  esp_err_t verr = volume_init();
+  if (verr != ESP_OK) {
+    printf("[audio] volume ADC init failed: %s (using full volume)\n", esp_err_to_name(verr));
+  }
+  int pot_raw = 0;
+  float gain = volume_read_gain(&pot_raw);
+  printf("[audio] volume pot GPIO4 raw=%d gain=%.2f\n", pot_raw, gain);
+
   static int16_t stereo_buf[256 * 2];
   int64_t t0 = esp_timer_get_time();
   int off = 0;
+  int chunk_idx = 0;
   bool ok = true;
   while (off < samples) {
+    if ((chunk_idx & 31) == 0 && chunk_idx > 0) {
+      float target = volume_read_gain(nullptr);
+      gain += (target - gain) * 0.5f;
+    }
+    int32_t gain_q15 = (int32_t)(gain * 32768.0f + 0.5f);
     int n = samples - off;
     if (n > 256) n = 256;
     for (int i = 0; i < n; i++) {
-      int16_t s = pcm[off + i];
+      int32_t v = ((int32_t)pcm[off + i] * gain_q15) >> 15;
+      if (v > 32767) v = 32767;
+      if (v < -32768) v = -32768;
+      int16_t s = (int16_t)v;
       stereo_buf[2 * i] = s;
       stereo_buf[2 * i + 1] = s;
     }
@@ -119,6 +183,7 @@ static void speaker_play(const int16_t* pcm, int samples) {
     }
     if (!ok) break;
     off += n;
+    chunk_idx++;
   }
   if (ok) {
     // Flush pending DMA buffers with silence so the tail is not truncated.

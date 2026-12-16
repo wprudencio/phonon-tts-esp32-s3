@@ -60,6 +60,16 @@ The ESP-IDF app plays each generated phrase through an external **MAX98357A** I2
 
 Audio is 24 kHz mono 16-bit, sent as stereo I2S with the same sample on left and right so any `SD_MODE` channel setting works. The `SD_MODE` pin can stay at its default; no MCLK is required. Pin assignments are constants at the top of `phonon_idf/main/main.cpp` if you wire to different GPIOs.
 
+### Volume pot (HW-233)
+
+| HW-233 | ESP32-S3 |
+|---|---|
+| VCC | 3V3 |
+| GND | GND |
+| OUT (wiper) | GPIO4 (ADC1_CH3) |
+
+The wiper sets playback volume (0–100%, squared for a more even taper) and is read live during playback. Pin/channel constants are also at the top of `phonon_idf/main/main.cpp`.
+
 ## 📁 Layout
 
 - `engine/` — portable C++ engine + host CLIs
