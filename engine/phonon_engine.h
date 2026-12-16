@@ -853,6 +853,30 @@ static inline float pie_dot_s16_f(const int16_t* wp, const int16_t* ap, int n) {
   int32_t hs = (int32_t)(int8_t)(hi & 0xffu);
   return (float)lo + (float)hs * 4294967296.0f;
 }
+// Two segmented dots accumulated into one ACCX result (halves drain/convert overhead).
+static inline float pie_dot2_s16_f(const int16_t* w1, const int16_t* a1,
+                                   const int16_t* w2, const int16_t* a2, int n) {
+  uint32_t lo = 0, hi = 0;
+  int cnt = n >> 3;
+  __asm__ __volatile__(
+    "ee.zero.accx\n"
+    "loop %4, 1f\n"
+    "ee.vld.128.ip q0, %0, 16\n"
+    "ee.vld.128.ip q1, %1, 16\n"
+    "ee.vmulas.s16.accx q0, q1\n"
+    "1:\n"
+    "loop %4, 2f\n"
+    "ee.vld.128.ip q2, %2, 16\n"
+    "ee.vld.128.ip q3, %3, 16\n"
+    "ee.vmulas.s16.accx q2, q3\n"
+    "2:\n"
+    "rur.accx_0 %5\n"
+    "rur.accx_1 %6\n"
+    : "+r"(w1), "+r"(a1), "+r"(w2), "+r"(a2), "+r"(cnt), "=r"(lo), "=r"(hi)
+    : : "memory");
+  int32_t hs = (int32_t)(int8_t)(hi & 0xffu);
+  return (float)lo + (float)hs * 4294967296.0f;
+}
 #endif
 
 struct Lin16TmCtx { float* y; const uint8_t* w; const uint8_t* bias; const float* x; int in, out; };
@@ -2207,22 +2231,31 @@ struct MimiModel {
   };
 
 #ifdef ESP_PLATFORM
-  struct QuantXJob { const float* x; int inC, T; int16_t* xq; float* xinv; };
+  struct QuantXJob {
+    const float* x; int inC, T; int16_t* xq; float* xinv;
+    int pass; float inv_scale, step;
+  };
   static void quant_x_range(void* p, int t0, int t1) {
     QuantXJob* c = (QuantXJob*)p;
     const int inC = c->inC, T = c->T;
-    for (int t = t0; t < t1; t++) {
-      float mx = 0.f;
-      for (int i = 0; i < inC; i++) {
-        float v = c->x[i * T + t];
-        float a = v >= 0.f ? v : -v;
-        if (a > mx) mx = a;
+    if (c->pass == 0) {
+      for (int t = t0; t < t1; t++) {
+        float mx = 0.f;
+        for (int i = 0; i < inC; i++) {
+          float v = c->x[i * T + t];
+          float a = v >= 0.f ? v : -v;
+          if (a > mx) mx = a;
+        }
+        c->xinv[t] = mx;
       }
-      float scale = mx > 0.f ? 32767.f / mx : 0.f;
-      c->xinv[t] = mx * (1.f / 32767.f);
-      int16_t* dst = c->xq + (size_t)t * inC;
-      for (int i = 0; i < inC; i++)
-        dst[i] = quantize_s16(c->x[i * T + t], scale);
+    } else {
+      const float scale = c->inv_scale, step = c->step;
+      for (int t = t0; t < t1; t++) {
+        c->xinv[t] = step;
+        int16_t* dst = c->xq + (size_t)t * inC;
+        for (int i = 0; i < inC; i++)
+          dst[i] = quantize_s16(c->x[i * T + t], scale);
+      }
     }
   }
 #endif
@@ -2288,10 +2321,22 @@ struct MimiModel {
           } else {
             for (int jj = 0; jj < 8; jj++) acc[jj] = 0.f;
           }
-          for (int t = tmin; t <= tmax; t++) {
-            int kk = r - t * stride;
-            const int16_t* xp = j->xq + (size_t)t * inC;
-            float xstep = j->xinv[t];
+          if (tmax > tmin) {
+            int kk0 = r - tmin * stride;
+            int kk1 = r - (tmin + 1) * stride;
+            const int16_t* xp0 = j->xq + (size_t)tmin * inC;
+            const int16_t* xp1 = j->xq + (size_t)(tmin + 1) * inC;
+            float xstep = j->xinv[tmin];
+            for (int jj = 0; jj < 8; jj++) {
+              const int16_t* w0 = panel + (jj * K + kk0) * inC;
+              const int16_t* w1 = panel + (jj * K + kk1) * inC;
+              float d = pie_dot2_s16_f(w0, xp0, w1, xp1, inC);
+              acc[jj] += d * (w_inv[jj] * xstep);
+            }
+          } else {
+            int kk = r - tmin * stride;
+            const int16_t* xp = j->xq + (size_t)tmin * inC;
+            float xstep = j->xinv[tmin];
             for (int jj = 0; jj < 8; jj++) {
               float d = pie_dot_s16_f(panel + (jj * K + kk) * inC, xp, inC);
               acc[jj] += d * (w_inv[jj] * xstep);
@@ -2528,7 +2573,13 @@ struct MimiModel {
       j.xinv = (float*)(arena + 24576 + 15360);
       j.wpanel[0] = (int16_t*)arena;
       j.wpanel[1] = (int16_t*)(arena + 12288);
-      QuantXJob qx{x, inC, T, j.xq, j.xinv};
+      QuantXJob qx{x, inC, T, j.xq, j.xinv, 0, 0.f, 0.f};
+      run_parallel_range(0, T, quant_x_range, &qx);
+      float gmax = 0.f;
+      for (int t = 0; t < T; t++) if (j.xinv[t] > gmax) gmax = j.xinv[t];
+      qx.pass = 1;
+      qx.inv_scale = gmax > 0.f ? 32767.f / gmax : 0.f;
+      qx.step = gmax * (1.f / 32767.f);
       run_parallel_range(0, T, quant_x_range, &qx);
     }
 #endif
