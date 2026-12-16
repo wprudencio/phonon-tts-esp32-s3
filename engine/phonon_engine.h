@@ -224,10 +224,19 @@ static inline float bf16_u16(uint16_t u) {
 #endif
 }
 
-// In-place bf16-bits -> int16 quantization of a row with 4-way unrolling.
-// Scale is chosen from the row max so |v*scale| <= 32767; truncation toward
-// zero saves the signed rounding step, and 4 independent chains hide FPU latency.
-static inline void quant_row_s16_trunc(int16_t* row, int n, float scale) {
+static inline int32_t round_s32(float v) {
+#ifdef ESP_PLATFORM
+  int32_t i;
+  __asm__("round.s %0, %1, 0" : "=r"(i) : "f"(v));
+  return i;
+#else
+  return (int32_t)(v + (v >= 0.f ? 0.5f : -0.5f));
+#endif
+}
+
+// In-place bf16-bits -> int16 quantization of a row with 4-way unrolling;
+// 4 independent chains hide FPU latency, and round.s keeps nearest rounding.
+static inline void quant_row_s16_round(int16_t* row, int n, float scale) {
   int p = 0;
 #ifdef ESP_PLATFORM
   for (; p + 4 <= n; p += 4) {
@@ -241,15 +250,15 @@ static inline void quant_row_s16_trunc(int16_t* row, int n, float scale) {
     __asm__("wfr %0, %1" : "=f"(f2) : "r"(b2));
     __asm__("wfr %0, %1" : "=f"(f3) : "r"(b3));
     float s0 = f0 * scale, s1 = f1 * scale, s2 = f2 * scale, s3 = f3 * scale;
-    row[p] = (int16_t)(int32_t)s0;
-    row[p + 1] = (int16_t)(int32_t)s1;
-    row[p + 2] = (int16_t)(int32_t)s2;
-    row[p + 3] = (int16_t)(int32_t)s3;
+    row[p] = (int16_t)round_s32(s0);
+    row[p + 1] = (int16_t)round_s32(s1);
+    row[p + 2] = (int16_t)round_s32(s2);
+    row[p + 3] = (int16_t)round_s32(s3);
   }
 #endif
   for (; p < n; p++) {
     float fv = bf16_u16((uint16_t)row[p]) * scale;
-    row[p] = (int16_t)(int32_t)fv;
+    row[p] = (int16_t)round_s32(fv);
   }
 }
 static inline float bf16_at(const uint8_t* p) {
@@ -812,11 +821,15 @@ static void linear_bf16_batch(float* y, const uint8_t* w, const uint8_t* bias,
 // (the old 16-accumulator version spilled them to the stack); the weight row is
 // small enough to hit cache on the second pass. Accumulation order is unchanged.
 static inline int16_t quantize_s16(float v, float scale) {
+#ifdef ESP_PLATFORM
+  return (int16_t)round_s32(v * scale);
+#else
   float s = v * scale;
   int32_t i = (int32_t)(s + (s >= 0.f ? 0.5f : -0.5f));
   if (i > 32767) i = 32767;
   if (i < -32767) i = -32767;
   return (int16_t)i;
+#endif
 }
 
 #ifdef ESP_PLATFORM
@@ -1895,7 +1908,7 @@ struct MimiModel {
       float mx = bf16_u16(mbits);
       float scale = mx > 0.f ? 32767.f / mx : 0.f;
       winv[o] = mx * (1.f / 32767.f);
-      quant_row_s16_trunc(dst, rowlen, scale);
+      quant_row_s16_round(dst, rowlen, scale);
     }
   }
 #endif
@@ -2212,7 +2225,7 @@ struct MimiModel {
           float mx = bf16_u16(mbits);
           float scale = mx > 0.f ? 32767.f / mx : 0.f;
           w_inv[jj] = mx * (1.f / 32767.f);
-          quant_row_s16_trunc(row, rowlen, scale);
+          quant_row_s16_round(row, rowlen, scale);
         }
         float b[8];
         for (int jj = 0; jj < 8; jj++)
