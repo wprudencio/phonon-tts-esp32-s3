@@ -223,6 +223,35 @@ static inline float bf16_u16(uint16_t u) {
   return bf16_val(u);
 #endif
 }
+
+// In-place bf16-bits -> int16 quantization of a row with 4-way unrolling.
+// Scale is chosen from the row max so |v*scale| <= 32767; truncation toward
+// zero saves the signed rounding step, and 4 independent chains hide FPU latency.
+static inline void quant_row_s16_trunc(int16_t* row, int n, float scale) {
+  int p = 0;
+#ifdef ESP_PLATFORM
+  for (; p + 4 <= n; p += 4) {
+    uint32_t b0 = (uint32_t)(uint16_t)row[p] << 16;
+    uint32_t b1 = (uint32_t)(uint16_t)row[p + 1] << 16;
+    uint32_t b2 = (uint32_t)(uint16_t)row[p + 2] << 16;
+    uint32_t b3 = (uint32_t)(uint16_t)row[p + 3] << 16;
+    float f0, f1, f2, f3;
+    __asm__("wfr %0, %1" : "=f"(f0) : "r"(b0));
+    __asm__("wfr %0, %1" : "=f"(f1) : "r"(b1));
+    __asm__("wfr %0, %1" : "=f"(f2) : "r"(b2));
+    __asm__("wfr %0, %1" : "=f"(f3) : "r"(b3));
+    float s0 = f0 * scale, s1 = f1 * scale, s2 = f2 * scale, s3 = f3 * scale;
+    row[p] = (int16_t)(int32_t)s0;
+    row[p + 1] = (int16_t)(int32_t)s1;
+    row[p + 2] = (int16_t)(int32_t)s2;
+    row[p + 3] = (int16_t)(int32_t)s3;
+  }
+#endif
+  for (; p < n; p++) {
+    float fv = bf16_u16((uint16_t)row[p]) * scale;
+    row[p] = (int16_t)(int32_t)fv;
+  }
+}
 static inline float bf16_at(const uint8_t* p) {
 #ifdef ESP_PLATFORM
   // GGUF tensor data is 32-byte aligned and rows are bf16, so p is 2-byte
@@ -1866,8 +1895,7 @@ struct MimiModel {
       float mx = bf16_u16(mbits);
       float scale = mx > 0.f ? 32767.f / mx : 0.f;
       winv[o] = mx * (1.f / 32767.f);
-      for (int p = 0; p < rowlen; p++)
-        dst[p] = quantize_s16(bf16_u16((uint16_t)dst[p]), scale);
+      quant_row_s16_trunc(dst, rowlen, scale);
     }
   }
 #endif
@@ -2184,8 +2212,7 @@ struct MimiModel {
           float mx = bf16_u16(mbits);
           float scale = mx > 0.f ? 32767.f / mx : 0.f;
           w_inv[jj] = mx * (1.f / 32767.f);
-          for (int p = 0; p < rowlen; p++)
-            row[p] = quantize_s16(bf16_u16((uint16_t)row[p]), scale);
+          quant_row_s16_trunc(row, rowlen, scale);
         }
         float b[8];
         for (int jj = 0; jj < 8; jj++)
@@ -2436,7 +2463,7 @@ struct MimiModel {
     j.wb[0] = wb; j.wb[1] = wb + 24576;
 #ifdef ESP_PLATFORM
     j.xq = nullptr; j.xinv = nullptr;
-    if ((inC & 7) == 0 && inC * K <= 2048) {
+    if ((inC & 7) == 0 && (long long)inC * K * 8 <= 24576) {
       // int16 activation [T][inC] and per-t scale in the arena tail (after the
       // two 48 KiB weight panels).
       j.xq = (int16_t*)(arena + 24576);
