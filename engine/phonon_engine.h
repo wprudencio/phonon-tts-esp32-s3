@@ -213,6 +213,16 @@ static inline float bf16_val(uint16_t u) {
   uint32_t v = ((uint32_t)u) << 16;
   float f; memcpy(&f, &v, 4); return f;
 }
+static inline float bf16_u16(uint16_t u) {
+#ifdef ESP_PLATFORM
+  uint32_t v = ((uint32_t)u) << 16;
+  float f;
+  __asm__ __volatile__("wfr %0, %1" : "=f"(f) : "r"(v));
+  return f;
+#else
+  return bf16_val(u);
+#endif
+}
 static inline float bf16_at(const uint8_t* p) {
 #ifdef ESP_PLATFORM
   // GGUF tensor data is 32-byte aligned and rows are bf16, so p is 2-byte
@@ -1667,7 +1677,12 @@ struct MimiModel {
     part_c1 = alloc_f(128 * 6);
     part_c2 = alloc_f(64 * 5);
     part_c3 = alloc_f(32 * 4);
+#ifdef ESP_PLATFORM
+    arena = (float*)heap_caps_aligned_alloc(16, sizeof(float) * ARENA_FLOATS,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#else
     arena = (float*)PHONON_MALLOC_INTERNAL(sizeof(float) * ARENA_FLOATS);
+#endif
     if (arena) memset(arena, 0, sizeof(float) * ARENA_FLOATS);
     // transformer scratch overlay
     float* a = arena;
@@ -1728,7 +1743,7 @@ struct MimiModel {
                 uint16_t a = h & 0x7fffu;
                 if (a > mbits) mbits = a;
               }
-              float mx = bf16_val(mbits);
+              float mx = bf16_u16(mbits);
               float scale = mx > 0.f ? 32767.f / mx : 0.f;
               c->inv[o] = mx * (1.f / 32767.f);
               int16_t* dst = c->dst + (size_t)o * c->in;
@@ -1791,10 +1806,47 @@ struct MimiModel {
     float* prev; float* y; bool add, elu_in;
     int mid; int bs;
     float* xw[2]; float* wf[2];
+#ifdef ESP_PLATFORM
+    bool pie;
+    int16_t* panel[2]; float* winv[2]; int16_t* xq[2];
+#endif
   };
 
+#ifdef ESP_PLATFORM
+  // Preload & quantize all output rows into internal int16 panel [o][kk][i]
+  // once per thread; shared by every time block of this layer.
+  static void conv1d_prepare_panel(Conv1dJob* j, int tid) {
+    const int inC = j->inC, outC = j->outC, K = j->K;
+    const int rowlen = inC * K;
+    int16_t* panel = j->panel[tid];
+    float* winv = j->winv[tid];
+    for (int o = 0; o < outC; o++) {
+      const uint8_t* rowp = j->W + (size_t)o * rowlen * 2;
+      int16_t* dst = panel + (size_t)o * rowlen;
+      // W row is [i][kk]; panel row is [kk][i] to match adjacent time slices of xq.
+      for (int i = 0; i < inC; i++) {
+        for (int kk = 0; kk < K; kk++) {
+          uint32_t raw;
+          __asm__ __volatile__("l16ui %0, %1, 0" : "=r"(raw) : "r"(rowp + 2 * (i * K + kk)));
+          dst[kk * inC + i] = (int16_t)raw;
+        }
+      }
+      uint16_t mbits = 0;
+      for (int p = 0; p < rowlen; p++) {
+        uint16_t a = ((uint16_t)dst[p]) & 0x7fffu;
+        if (a > mbits) mbits = a;
+      }
+      float mx = bf16_u16(mbits);
+      float scale = mx > 0.f ? 32767.f / mx : 0.f;
+      winv[o] = mx * (1.f / 32767.f);
+      for (int p = 0; p < rowlen; p++)
+        dst[p] = quantize_s16(bf16_u16((uint16_t)dst[p]), scale);
+    }
+  }
+#endif
+
   static void conv1d_do_block(Conv1dJob* j, int t0, int tb, int tid, int o_begin, int o_end) {
-    const int inC = j->inC, T = j->T, K = j->K;
+    const int inC = j->inC, T = j->T, K = j->K, outC = j->outC;
     const bool add = j->add, elu_in = j->elu_in;
     const float* x = j->x;
     const uint8_t* W = j->W;
@@ -1818,6 +1870,36 @@ struct MimiModel {
         dst[jj] = v;
       }
     }
+#ifdef ESP_PLATFORM
+    if (j->pie) {
+      float mx = 0.f;
+      const int wn = inC * wlen;
+      for (int p = 0; p < wn; p++) {
+        float a = xw[p] >= 0.f ? xw[p] : -xw[p];
+        if (a > mx) mx = a;
+      }
+      float scale = mx > 0.f ? 32767.f / mx : 0.f;
+      float xstep = mx * (1.f / 32767.f);
+      int16_t* xq = j->xq[tid];
+      for (int jj = 0; jj < wlen; jj++) {
+        int16_t* qr = xq + jj * inC;
+        for (int i = 0; i < inC; i++)
+          qr[i] = quantize_s16(xw[i * wlen + jj], scale);
+      }
+      const int rowlen = K * inC;
+      for (int o = 0; o < outC; o++) {
+        float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
+        const int16_t* wr = j->panel[tid] + (size_t)o * rowlen;
+        float mul = j->winv[tid][o] * xstep;
+        float* yrow = y + o * T + t0;
+        for (int tt = 0; tt < tb; tt++) {
+          float d = pie_dot_s16_f(wr, xq + tt * inC, rowlen);
+          yrow[tt] = bv + (add ? yrow[tt] : 0.f) + d * mul;
+        }
+      }
+      return;
+    }
+#endif
     for (int o = o_begin; o < o_end; o++) {
       float bv = bias ? bf16_at(bias + 2 * o) : 0.f;
       for (int i = 0; i < inC; i++) {
@@ -1884,6 +1966,9 @@ struct MimiModel {
   static void conv1d_blocks_range(void* p, int b0, int b1) {
     Conv1dJob* j = (Conv1dJob*)p;
     int tid = (b0 >= j->mid) ? 1 : 0;
+#ifdef ESP_PLATFORM
+    if (j->pie) conv1d_prepare_panel(j, tid);
+#endif
     for (int b = b0; b < b1; b++) {
       int t0 = b * j->bs;
       int tb = j->T - t0; if (tb > j->bs) tb = j->bs;
@@ -1907,6 +1992,20 @@ struct MimiModel {
     j.wf[0] = wf; j.wf[1] = wf + 512;
     j.bs = (inC <= 64 && K <= 3) ? 32 : 16;
     int nb = (T + j.bs - 1) / j.bs;
+#ifdef ESP_PLATFORM
+    j.pie = false;
+    if (nb > 1 && (inC & 7) == 0 &&
+        (long long)outC * inC * K <= 24576 && outC >= 8 && outC <= 256 &&
+        K * inC >= 32 && inC * (j.bs + K - 1) <= 4096) {
+      j.pie = true;
+      j.panel[0] = (int16_t*)arena;
+      j.panel[1] = (int16_t*)(arena + 12288);
+      j.winv[0] = arena + 28672;
+      j.winv[1] = arena + 28672 + 256;
+      j.xq[0] = (int16_t*)(arena + 24576);
+      j.xq[1] = (int16_t*)(arena + 24576 + 2048);
+    }
+#endif
     if (nb <= 1) {
       // single block: split output channels; window build is cheap here
       j.mid = outC / 2;
@@ -1989,7 +2088,31 @@ struct MimiModel {
     const uint8_t* W; const uint8_t* bias;
     float* partial; float* y;
     float* wb[2];
+#ifdef ESP_PLATFORM
+    int16_t* xq; float* xinv; int16_t* wpanel[2];
+#endif
   };
+
+#ifdef ESP_PLATFORM
+  struct QuantXJob { const float* x; int inC, T; int16_t* xq; float* xinv; };
+  static void quant_x_range(void* p, int t0, int t1) {
+    QuantXJob* c = (QuantXJob*)p;
+    const int inC = c->inC, T = c->T;
+    for (int t = t0; t < t1; t++) {
+      float mx = 0.f;
+      for (int i = 0; i < inC; i++) {
+        float v = c->x[i * T + t];
+        float a = v >= 0.f ? v : -v;
+        if (a > mx) mx = a;
+      }
+      float scale = mx > 0.f ? 32767.f / mx : 0.f;
+      c->xinv[t] = mx * (1.f / 32767.f);
+      int16_t* dst = c->xq + (size_t)t * inC;
+      for (int i = 0; i < inC; i++)
+        dst[i] = quantize_s16(c->x[i * T + t], scale);
+    }
+  }
+#endif
 
   static void convtr_do_block(ConvtrJob* j, int ob, int nb, int tid) {
     const int inC = j->inC, T = j->T, outC = j->outC, K = j->K;
@@ -2001,6 +2124,77 @@ struct MimiModel {
     float* y = j->y;
     float* wb = j->wb[tid];
     if (nb == 8) {
+#ifdef ESP_PLATFORM
+      if (j->xq) {
+        int16_t* panel = j->wpanel[tid];
+        // Read this block's bf16 weights from flash once into internal SRAM as
+        // raw bf16 in PIE dot layout [j][kk][i].
+        for (int i = 0; i < inC; i++) {
+          const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
+          for (int jj = 0; jj < 8; jj++) {
+            const uint8_t* wj = wi + (size_t)jj * K * 2;
+            for (int kk = 0; kk < K; kk++) {
+#ifdef ESP_PLATFORM
+              uint32_t raw;
+              __asm__ __volatile__("l16ui %0, %1, 0" : "=r"(raw) : "r"(wj + 2 * kk));
+#else
+              uint32_t raw = (uint32_t)wj[2 * kk] | ((uint32_t)wj[2 * kk + 1] << 8);
+#endif
+              panel[(jj * K + kk) * inC + i] = (int16_t)raw;
+            }
+          }
+        }
+        // Quantize each output row in place and compute its out scale.
+        float w_inv[8];
+        const int rowlen = K * inC;
+        for (int jj = 0; jj < 8; jj++) {
+          int16_t* row = panel + jj * rowlen;
+          uint16_t mbits = 0;
+          for (int p = 0; p < rowlen; p++) {
+            uint16_t a = ((uint16_t)row[p]) & 0x7fffu;
+            if (a > mbits) mbits = a;
+          }
+          float mx = bf16_u16(mbits);
+          float scale = mx > 0.f ? 32767.f / mx : 0.f;
+          w_inv[jj] = mx * (1.f / 32767.f);
+          for (int p = 0; p < rowlen; p++)
+            row[p] = quantize_s16(bf16_u16((uint16_t)row[p]), scale);
+        }
+        float b[8];
+        for (int jj = 0; jj < 8; jj++)
+          b[jj] = bias ? bf16_at(bias + 2 * (ob + jj)) : 0.f;
+        for (int r = 0; r < outLen + pt; r++) {
+          int tmin = (r - (K - 1) + stride - 1) / stride; if (tmin < 0) tmin = 0;
+          int tmax = r / stride; if (tmax > T - 1) tmax = T - 1;
+          float acc[8];
+          if (r < outLen) {
+            if (r < pt) {
+              for (int jj = 0; jj < 8; jj++) acc[jj] = b[jj] + partial[(ob + jj) * pt + r];
+            } else {
+              for (int jj = 0; jj < 8; jj++) acc[jj] = b[jj];
+            }
+          } else {
+            for (int jj = 0; jj < 8; jj++) acc[jj] = 0.f;
+          }
+          for (int t = tmin; t <= tmax; t++) {
+            int kk = r - t * stride;
+            const int16_t* xp = j->xq + (size_t)t * inC;
+            float xstep = j->xinv[t];
+            for (int jj = 0; jj < 8; jj++) {
+              float d = pie_dot_s16_f(panel + (jj * K + kk) * inC, xp, inC);
+              acc[jj] += d * (w_inv[jj] * xstep);
+            }
+          }
+          if (r < outLen) {
+            for (int jj = 0; jj < 8; jj++) y[(ob + jj) * outLen + r] = acc[jj];
+          } else {
+            int pr = r - outLen;
+            for (int jj = 0; jj < 8; jj++) partial[(ob + jj) * pt + pr] = acc[jj];
+          }
+        }
+        return;
+      }
+#endif
       for (int i = 0; i < inC; i++) {
         const uint8_t* wi = W + ((size_t)i * outC + ob) * K * 2;
         for (int jj = 0; jj < 8; jj++) {
@@ -2213,6 +2407,19 @@ struct MimiModel {
     j.bsz = bsz; j.nblocks = nblocks;
     j.W = W; j.bias = bias; j.partial = partial; j.y = y;
     j.wb[0] = wb; j.wb[1] = wb + 24576;
+#ifdef ESP_PLATFORM
+    j.xq = nullptr; j.xinv = nullptr;
+    if ((inC & 7) == 0 && inC * K <= 2048) {
+      // int16 activation [T][inC] and per-t scale in the arena tail (after the
+      // two 48 KiB weight panels).
+      j.xq = (int16_t*)(arena + 24576);
+      j.xinv = (float*)(arena + 24576 + 15360);
+      j.wpanel[0] = (int16_t*)arena;
+      j.wpanel[1] = (int16_t*)(arena + 12288);
+      QuantXJob qx{x, inC, T, j.xq, j.xinv};
+      run_parallel_range(0, T, quant_x_range, &qx);
+    }
+#endif
     j.mid = nblocks / 2;
     run_parallel_range(0, nblocks, convtr_range, &j);
   }
