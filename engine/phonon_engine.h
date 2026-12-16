@@ -1676,8 +1676,15 @@ struct MimiModel {
   static constexpr int KV_BUF_FLOATS = KT_STRIDE * MIMI_HD; // 17152
   static constexpr int UP_FLOATS = 512 * 16; // 8192 (overlays kvf: up is consumed before attention)
   static constexpr int CONV_FLOATS = 2 * 24576 + 2 * 2304 + 2 * 512; // 54784
+#ifdef ESP_PLATFORM
+  // The on-device conv kernels use internal int16 panels/windows and the old
+  // scalar window buffers fit at the arena start, so 48,512 floats cover every
+  // device phase (conv1d PIE buffers end at 48,512; transformer at 37,632).
+  static constexpr int ARENA_FLOATS = 48512;
+#else
   static constexpr int ARENA_FLOATS = CONV_FLOATS > (TR_BASE_FLOATS + KV_BUF_FLOATS)
                                     ? CONV_FLOATS : (TR_BASE_FLOATS + KV_BUF_FLOATS);
+#endif
   float* arena;
   float* tr_x; float* tr_norm_t; float* tr_qkv; float* tr_ff;
   float* kvf; // per-head union window: K transposed [HD][KT_STRIDE] then reused for V [len][HD]
@@ -1786,9 +1793,17 @@ struct MimiModel {
     kvf       = a; a += KV_BUF_FLOATS;          // 17152
     up        = kvf;                             // upsample output shares kvf (consumed before attention)
     // conv scratch overlay (same memory as transformer scratch, used after it)
+#ifdef ESP_PLATFORM
+    // PIE conv paths use panels at the arena start; scalar conv1d windows and
+    // depthwise weight scratch overlay the start (never live simultaneously).
+    wb = arena;
+    xw = arena;
+    wf = arena + 2 * 2304;
+#else
     wb = arena;                                  // 2 x 24576 weight unpack buffers
     xw = arena + 2 * 24576;                      // 2 x 2304 input windows (TB=32 for inC<=64, else 16)
     wf = arena + 2 * 24576 + 2 * 2304;           // 2 x 512 unpacked weight rows
+#endif
     P = alloc_f(61440);   // max: convtr3 output 32 x 1920
     Q = alloc_f(30720);   // max: res2b / convtr2 output 64 x 480
     R = alloc_f(30720);   // max: res3a output 16 x 1920
