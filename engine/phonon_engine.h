@@ -2466,6 +2466,41 @@ struct MimiModel {
     }
   }
 
+#ifdef ESP_PLATFORM
+  // Convert 64 fp16 values to fp32 with a branchless normal-value bit formula
+  // (subnormals flush to signed zero; no inf/NaN occur in KV cache).
+  static inline void f16x64_to_f32_asm(const uint16_t* src, float* dst, int dst_stride) {
+    const uint16_t* sp = src;
+    float* dp = dst;
+    int cnt = MIMI_HD;
+    uint32_t h = 0, s = 0, m = 0, e = 0, t = 0, bits = 0;
+    const uint32_t coff = 0x38000000u;
+    const uint32_t zero = 0;
+    __asm__ __volatile__(
+      "loop %2, 1f\n"
+      "l16ui %3, %0, 0\n"
+      "extui %4, %3, 15, 1\n"
+      "slli %4, %4, 31\n"
+      "extui %5, %3, 0, 15\n"
+      "slli %5, %5, 13\n"
+      "add %5, %5, %10\n"
+      "extui %6, %3, 10, 5\n"
+      "sub %7, %11, %6\n"
+      "srai %7, %7, 31\n"
+      "and %5, %5, %7\n"
+      "or %8, %5, %4\n"
+      "wfr f0, %8\n"
+      "ssi f0, %1, 0\n"
+      "add %1, %1, %9\n"
+      "addi %0, %0, 2\n"
+      "1:\n"
+      : "+r"(sp), "+r"(dp), "+r"(cnt),
+        "=&r"(h), "=&r"(s), "=&r"(m), "=&r"(e), "=&r"(t), "=&r"(bits)
+      : "r"(dst_stride), "r"(coff), "r"(zero)
+      : "f0", "memory");
+  }
+#endif
+
   struct AttnKvCtx {
     const uint16_t* src; // head base of kc or vc: [slot][MIMI_HD] contiguous
     float* dst;
@@ -2478,6 +2513,13 @@ struct MimiModel {
       int kpos = c->kmin + k;
       int slot = kpos % MIMI_CAP;
       const uint16_t* src = c->src + (size_t)slot * MIMI_HD;
+#ifdef ESP_PLATFORM
+      if (c->transpose) {
+        f16x64_to_f32_asm(src, c->dst + k, KT_STRIDE * 4);
+      } else {
+        f16x64_to_f32_asm(src, c->dst + k * MIMI_HD, 4);
+      }
+#else
       if (c->transpose) {
         for (int i = 0; i < MIMI_HD; i++)
           c->dst[i * KT_STRIDE + k] = f16_to_f32(src[i]);
@@ -2485,6 +2527,7 @@ struct MimiModel {
         float* vr = c->dst + k * MIMI_HD;
         for (int i = 0; i < MIMI_HD; i++) vr[i] = f16_to_f32(src[i]);
       }
+#endif
     }
   }
   struct AttnScoreCtx {
