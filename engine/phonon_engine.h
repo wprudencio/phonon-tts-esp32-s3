@@ -268,6 +268,24 @@ static inline float fast_expf(float x) {
   return p * f32_from_bits((uint32_t)(n + 127) << 23);
 }
 
+// For x <= 0 (ELU and Mimi softmax): no positive-range branch, degree-5
+// Taylor on |r| <= ln(2)/2 (rel err < 3e-6).
+static inline float fast_expf_neg(float x) {
+  if (x < -87.3f) return 0.f;
+  float z = x * 1.4426950408889634f;
+  int n = (int)(z - 0.5f);
+  float nf = (float)n;
+  float r = x - nf * 0.693145751953125f;
+  r = r - nf * 1.4286068202862268e-06f;
+  float p = 1.f / 120.f;
+  p = 1.f / 24.f + r * p;
+  p = 1.f / 6.f + r * p;
+  p = 0.5f + r * p;
+  p = 1.f + r * p;
+  p = 1.f + r * p;
+  return p * f32_from_bits((uint32_t)(n + 127) << 23);
+}
+
 static const float kErfCoeff[128][4] = {
 {0.f,0.0352618508f,-6.72253719e-09f,-1.14683817e-05f},
 {0.0352503732f,0.0352274291f,-3.44252476e-05f,-1.14012782e-05f},
@@ -1001,6 +1019,15 @@ static inline void softmax_inplace(float* a, int n) {
   for (int i = 1; i < n; i++) if (a[i] > m) m = a[i];
   float s = 0.f;
   for (int i = 0; i < n; i++) { a[i] = fast_expf(a[i] - m); s += a[i]; }
+  float inv = 1.f / s;
+  for (int i = 0; i < n; i++) a[i] *= inv;
+}
+
+static inline void softmax_inplace_neg(float* a, int n) {
+  float m = a[0];
+  for (int i = 1; i < n; i++) if (a[i] > m) m = a[i];
+  float s = 0.f;
+  for (int i = 0; i < n; i++) { a[i] = fast_expf_neg(a[i] - m); s += a[i]; }
   float inv = 1.f / s;
   for (int i = 0; i < n; i++) a[i] *= inv;
 }
@@ -1786,14 +1813,14 @@ struct MimiModel {
   struct EluJob { float* x; };
   static void elu_range_fn(void* p, int b, int e) {
     float* x = ((EluJob*)p)->x;
-    for (int i = b; i < e; i++) x[i] = x[i] > 0.f ? x[i] : (fast_expf(x[i]) - 1.f);
+    for (int i = b; i < e; i++) x[i] = x[i] > 0.f ? x[i] : (fast_expf_neg(x[i]) - 1.f);
   }
   static void elu_inplace(float* x, int n) {
     EluJob j{x};
     run_parallel_range(0, n, elu_range_fn, &j);
   }
   static void elu_to(float* dst, const float* src, int n) {
-    for (int i = 0; i < n; i++) dst[i] = src[i] > 0.f ? src[i] : (fast_expf(src[i]) - 1.f);
+    for (int i = 0; i < n; i++) dst[i] = src[i] > 0.f ? src[i] : (fast_expf_neg(src[i]) - 1.f);
   }
 
   // Conv1d with BF16 weights, stride 1, causal streaming (zero padding), optional add-to-y
@@ -1866,7 +1893,7 @@ struct MimiModel {
         float v;
         if (idx < 0) v = (P > 0 && prev) ? prev[i * P + (P + idx)] : 0.f;
         else v = src[idx];
-        if (elu_in) v = v > 0.f ? v : (fast_expf(v) - 1.f);
+        if (elu_in) v = v > 0.f ? v : (fast_expf_neg(v) - 1.f);
         dst[jj] = v;
       }
     }
@@ -2020,7 +2047,7 @@ struct MimiModel {
       for (int i = 0; i < inC; i++) {
         for (int jj = 0; jj < P; jj++) {
           float v = x[i * T + (T - P) + jj];
-          if (elu_in) v = v > 0.f ? v : (fast_expf(v) - 1.f);
+          if (elu_in) v = v > 0.f ? v : (fast_expf_neg(v) - 1.f);
           prev[i * P + jj] = v;
         }
       }
@@ -2440,7 +2467,7 @@ struct MimiModel {
   }
 
   struct AttnKvCtx {
-    const uint16_t* src; // head slice of kc or vc: [slot][MIMI_D] with channel offset applied
+    const uint16_t* src; // head base of kc or vc: [slot][MIMI_HD] contiguous
     float* dst;
     int kmin;
     bool transpose; // true: K [dim][key], false: V [key][dim]
@@ -2450,7 +2477,7 @@ struct MimiModel {
     for (int k = k0; k < k1; k++) {
       int kpos = c->kmin + k;
       int slot = kpos % MIMI_CAP;
-      const uint16_t* src = c->src + (size_t)slot * MIMI_D;
+      const uint16_t* src = c->src + (size_t)slot * MIMI_HD;
       if (c->transpose) {
         for (int i = 0; i < MIMI_HD; i++)
           c->dst[i * KT_STRIDE + k] = f16_to_f32(src[i]);
@@ -2500,7 +2527,7 @@ struct MimiModel {
         for (int i = 0; i < MIMI_HD; i++) s += q[i] * kr[i * KT_STRIDE];
         srow[j] = s * c->inv_sqrt_d;
       }
-      softmax_inplace(srow, nk);
+      softmax_inplace_neg(srow, nk);
     }
   }
   struct AttnVCtx {
@@ -2653,8 +2680,8 @@ struct MimiModel {
             kk[2*i] = k0 * c - k1 * s; kk[2*i+1] = k0 * s + k1 * c;
           }
           int slot = p % MIMI_CAP;
-          uint16_t* kd = kc + (size_t)slot * MIMI_D + h * MIMI_HD;
-          uint16_t* vd = vc + (size_t)slot * MIMI_D + h * MIMI_HD;
+          uint16_t* kd = kc + ((size_t)h * MIMI_CAP + slot) * MIMI_HD;
+          uint16_t* vd = vc + ((size_t)h * MIMI_CAP + slot) * MIMI_HD;
           for (int i = 0; i < MIMI_HD; i++) {
             kd[i] = f32_to_f16(kk[i]);
             vd[i] = f32_to_f16(row[2 * MIMI_D + h * MIMI_HD + i]);
@@ -2670,12 +2697,12 @@ struct MimiModel {
       for (int h = 0; h < MIMI_HEADS; h++) {
         float* S = tr_ff; // [16][256] scratch, free until the FFN
         // Pass 1: load keys into kvf as K^T [dim][key]
-        AttnKvCtx kctx{kc + h * MIMI_HD, kvf, kmin, true};
+        AttnKvCtx kctx{kc + (size_t)h * MIMI_CAP * MIMI_HD, kvf, kmin, true};
         run_parallel_range(0, ulen, attn_kv_range, &kctx);
         AttnScoreCtx sctx{kvf, tr_qkv, S, base, kmin, h * MIMI_HD, inv_sqrt_d};
         run_parallel_range(0, T, attn_score_range, &sctx);
         // Pass 2: overwrite kvf with values [key][dim]
-        AttnKvCtx vkctx{vc + h * MIMI_HD, kvf, kmin, false};
+        AttnKvCtx vkctx{vc + (size_t)h * MIMI_CAP * MIMI_HD, kvf, kmin, false};
         run_parallel_range(0, ulen, attn_kv_range, &vkctx);
         AttnVCtx vctx{kvf, S, tr_norm_t, base, kmin, h};
         run_parallel_range(0, MIMI_HD / 8, attn_v_range, &vctx);
