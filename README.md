@@ -70,10 +70,31 @@ Audio is 24 kHz mono 16-bit, sent as stereo I2S with the same sample on left and
 
 The wiper sets playback volume (0–100%, squared for a more even taper) and is read live during playback. Pin/channel constants are also at the top of `phonon_idf/main/main.cpp`.
 
+## 💬 Interactive TUI (type & send messages)
+
+The ESP-IDF app now runs interactively: after boot it prints `[ready]` and waits for text lines on the USB serial console (115200 baud). Each message is normalized, split into chunks up to 16 tokens, synthesized, and played through the MAX98357A.
+
+Use the terminal UI client (requires `pyserial`: `pip install pyserial`):
+
+```sh
+python3 tools/tts_tui.py                 # auto-detects ESP32 serial port
+# or specify explicitly:
+python3 tools/tts_tui.py /dev/cu.usbmodem5AE80117911 --baud 115200
+```
+
+TUI controls:
+- **Enter** — send the typed message
+- **Ctrl+U** — clear input
+- **PgUp / PgDn** — scroll log (Home / End jump)
+- **Ctrl+C** — quit
+
+The log/status area shows synthesis progress, volume pot readings, and playback status.
+
 ## 📁 Layout
 
 - `engine/` — portable C++ engine + host CLIs
-- `phonon_idf/` — ESP-IDF app (recommended)
+- `phonon_idf/` — ESP-IDF app (recommended; interactive serial + I2S speaker)
+- `tools/tts_tui.py` — terminal UI client for typing and sending messages
 - `phonon_esp32/` — Arduino bring-up + custom partition table
 - `*.wav` — captured previews / host references
 - `.agents/` — agent setup → download → build → flash guide, PCM extraction script, and hardware notes

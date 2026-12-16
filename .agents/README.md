@@ -397,8 +397,10 @@ To test or regenerate a sample:
 5. When updating README previews/timings, keep the table in README and the player media in sync; regenerate WAVs only from the current firmware and note any timing change. Preview players in README are GitHub attachment URLs (raw `<audio>` is stripped by GitHub); to replace one, upload the new clip through the GitHub markdown editor and update the URL line(s).
 
 Host `host_long.cpp` splits text into sentences by `.`, `!`, `?` and chunks by
-`max_chunk` tokens (default arg `24`). Device `main.cpp` does not chunk sentences —
-it runs one `kText`; keep phrases short for the device demo.
+`max_chunk` tokens (default arg `24`). Device `main.cpp` runs an interactive serial
+loop: send text lines at 115200 baud (or use `tools/tts_tui.py`), and it normalizes,
+chunks into <=16-token pieces, synthesizes, and plays through the MAX98357A I2S
+amplifier with GPIO4 volume pot control.
 
 ## Verification checklist for any code change
 

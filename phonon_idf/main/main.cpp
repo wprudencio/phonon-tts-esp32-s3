@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -202,10 +203,228 @@ static void speaker_play(const int16_t* pcm, int samples) {
   fflush(stdout);
 }
 
+
+struct SynthChunk {
+  int32_t tokens[32];
+  int nt;
+  int words;
+};
+
+static bool is_word_char_ascii(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+         (c >= 'a' && c <= 'z') || c == '\'';
+}
+
+// UART VFS may return partial chunks; accumulate until newline/CR arrives.
+static int read_serial_line(char* dst, int cap) {
+  int n = 0;
+  while (n < cap - 1) {
+    char* p = dst + n;
+    if (!fgets(p, cap - n, stdin)) {
+      vTaskDelay(1);
+      continue;
+    }
+    int l = (int)strlen(p);
+    if (l <= 0) {
+      vTaskDelay(1);
+      continue;
+    }
+    n += l;
+    if (dst[n - 1] == '\n' || dst[n - 1] == '\r') break;
+  }
+  dst[cap - 1] = 0;
+  while (n > 0 && (dst[n - 1] == '\n' || dst[n - 1] == '\r')) dst[--n] = 0;
+  return n;
+}
+
+// Keep only characters the Unigram tokenizer handles cleanly; map punctuation
+// that would trigger byte fallback to commas/spaces.
+static int normalize_text(const char* src, char* dst, int cap) {
+  int n = 0;
+  bool last_space = true;
+  for (const unsigned char* p = (const unsigned char*)src; *p && n < cap - 1; p++) {
+    unsigned char c = *p;
+    if (c == '\r' || c == '\n') break;
+    if (c >= 128) continue;
+    char out = (char)c;
+    if (c == '\t' || c == '(' || c == ')' || c == '[' || c == ']' ||
+        c == '{' || c == '}' || c == '"')
+      out = ' ';
+    else if (c == ':' || c == ';')
+      out = ',';
+    else if (c == '/')
+      out = ' ';
+    else if (!(isalnum(c) || c == ' ' || c == '.' || c == ',' || c == '!' ||
+               c == '?' || c == '\'' || c == '-'))
+      out = ' ';
+    if (out == ' ') {
+      if (last_space) continue;
+      last_space = true;
+    } else {
+      last_space = false;
+    }
+    dst[n++] = out;
+  }
+  while (n > 0 && (dst[n - 1] == ' ' || dst[n - 1] == ',')) n--;
+  dst[n] = 0;
+  return n;
+}
+
+static int build_chunks(const char* text, Tokenizer& tok, SynthChunk* chunks, int max_chunks) {
+  const int max_tokens = 16; // keeps one chunk comfortably inside the PSRAM PCM buffer
+  int nchunks = 0;
+  SynthChunk cur;
+  memset(&cur, 0, sizeof(cur));
+  auto flush = [&]() {
+    if (cur.nt > 0) {
+      if (nchunks < max_chunks) chunks[nchunks++] = cur;
+      memset(&cur, 0, sizeof(cur));
+    }
+  };
+  const char* p = text;
+  while (*p && nchunks < max_chunks) {
+    const char* seg_start = p;
+    const char* seg_end = p;
+    while (*seg_end) {
+      char c = *seg_end;
+      if (c == '.' || c == '!' || c == '?') {
+        const char* j = seg_end + 1;
+        while (*j == '"' || *j == '\'' || *j == ')' || *j == ']') j++;
+        if (*j == 0 || *j == ' ' || *j == '\n') {
+          seg_end = j;
+          break;
+        }
+      }
+      seg_end++;
+    }
+    if (*seg_end == 0) seg_end = p + strlen(p);
+    int slen = (int)(seg_end - seg_start);
+    if (slen <= 0) { p = seg_end; continue; }
+    if (slen > 300) slen = 300;
+    char seg[320];
+    memcpy(seg, seg_start, slen);
+    seg[slen] = 0;
+    int ws = 0;
+    bool inw = false;
+    for (int i = 0; i < slen; i++) {
+      if (is_word_char_ascii(seg[i])) {
+        if (!inw) { ws++; inw = true; }
+      } else {
+        inw = false;
+      }
+    }
+    int32_t ids[256];
+    int nids = tok.encode(seg, ids, 256);
+    if (nids <= 0) { p = seg_end; continue; }
+    if (nids > max_tokens) {
+      flush();
+      int off = 0;
+      while (off < nids && nchunks < max_chunks) {
+        int take = nids - off;
+        if (take > max_tokens) take = max_tokens;
+        SynthChunk ck;
+        memset(&ck, 0, sizeof(ck));
+        ck.nt = take;
+        for (int k = 0; k < take; k++) ck.tokens[k] = ids[off + k];
+        ck.words = (int)(ws * (double)take / (double)nids);
+        if (ck.words < 1) ck.words = 1;
+        chunks[nchunks++] = ck;
+        off += take;
+      }
+    } else {
+      if (cur.nt > 0 && cur.nt + nids > max_tokens) flush();
+      for (int k = 0; k < nids; k++) cur.tokens[cur.nt++] = ids[k];
+      cur.words += ws;
+    }
+    p = seg_end;
+  }
+  if (cur.nt > 0 && nchunks < max_chunks) chunks[nchunks++] = cur;
+  return nchunks;
+}
+
+static void synth_and_play_chunk(SynthChunk& ck, FlowModel* fm, MimiModel* mm,
+                                 int chunk_no, int chunk_total, uint64_t* rng) {
+  fm->pos = 0;
+  memset(fm->kv, 0, (size_t)NL * 2 * MAX_SEQ * D * sizeof(uint16_t));
+  mm->reset();
+  float t_out[D], latent[LDIM], eos = 0.f;
+  memset(latent, 0, sizeof(latent));
+  int64_t tp = esp_timer_get_time();
+  if (!fm->prefill(ck.tokens, ck.nt, t_out)) {
+    printf("[error] prefill failed (nt=%d pos=%d)\n", ck.nt, fm->pos);
+    fflush(stdout);
+    return;
+  }
+  printf("[synth] chunk %d/%d tokens=%d words=%d prefill=%lld ms\n",
+         chunk_no, chunk_total, ck.nt, ck.words,
+         (long long)((esp_timer_get_time() - tp) / 1000));
+  fflush(stdout);
+  int max_samples = 131072;
+  int16_t* pcm_store = (int16_t*)heap_caps_malloc(256 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!pcm_store) {
+    printf("[error] pcm buffer alloc failed (psram free=%u KB)\n",
+           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    fflush(stdout);
+    return;
+  }
+  int frame_budget = (int)ceilf(((float)ck.nt / 3.f + 2.f) * 12.5f);
+  int frames_after_eos = (ck.words <= 4) ? 3 : 1;
+  int max_frames = max_samples / FRAME_SAMPLES;
+  if (frame_budget > max_frames) frame_budget = max_frames;
+  int countdown = -1;
+  int emitted = 0;
+  int stored = 0;
+  int64_t chunk_t0 = esp_timer_get_time();
+  for (int f = 0; f < frame_budget; f++) {
+    int64_t tf = esp_timer_get_time();
+    float lat[LDIM];
+    fm->step(f == 0 ? nullptr : latent, f == 0 ? t_out : nullptr, t_out, lat, &eos, 0.f, rng);
+    memcpy(latent, lat, sizeof(latent));
+    int64_t tm = esp_timer_get_time();
+    float frame[FRAME_SAMPLES];
+    mm->decode_frame(latent, fm->emb_mean, fm->emb_std, frame);
+    int64_t td = esp_timer_get_time();
+    printf("frame %d flow_ms=%lld mimi_ms=%lld eos=%.3f\n",
+           f, (long long)((tm - tf) / 1000), (long long)((td - tm) / 1000), eos);
+    fflush(stdout);
+    for (int i = 0; i < FRAME_SAMPLES; i++) {
+      float v = frame[i];
+      int gi = emitted * FRAME_SAMPLES + i;
+      if (gi < 480) {
+        float tt = (float)gi / 480.f;
+        v *= 0.5f - 0.5f * cosf(3.14159265f * tt);
+      }
+      if (v > 1.f) v = 1.f;
+      if (v < -1.f) v = -1.f;
+      pcm_store[stored + i] = (int16_t)(v * 32767.f);
+    }
+    stored += FRAME_SAMPLES;
+    emitted++;
+    bool is_eos = eos > 4.0f;
+    bool stop;
+    if (is_eos && countdown < 0) countdown = frames_after_eos;
+    if (countdown < 0) stop = false;
+    else if (countdown == 0) stop = true;
+    else { countdown--; stop = false; }
+    if (stop) break;
+    vTaskDelay(1);
+  }
+  printf("[synth] chunk %d done frames=%d samples=%d audio=%.2fs elapsed=%lld ms\n",
+         chunk_no, emitted, stored, (float)stored / (float)SAMPLE_RATE,
+         (long long)((esp_timer_get_time() - chunk_t0) / 1000));
+  fflush(stdout);
+  if (stored > 0) {
+    speaker_play(pcm_store, stored);
+    fflush(stdout);
+  }
+  heap_caps_free(pcm_store);
+}
+
 extern "C" void app_main(void) {
   vTaskDelay(pdMS_TO_TICKS(500));
   printf("[phonon-idf] start, psram free=%u KB, cpu=%d MHz\n",
-         (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)/1024), CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+         (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+         CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
   esp_partition_subtype_t sub = (esp_partition_subtype_t)0x40;
   const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, sub, "model");
   if (!part) { printf("model partition not found\n"); return; }
@@ -217,90 +436,55 @@ extern "C" void app_main(void) {
   if (!gguf_parse(g, (const uint8_t*)map, kModelSize)) { printf("gguf fail\n"); return; }
   static Tokenizer tok;
   if (!tok.load(kTokenizerData, kTokenizerDataSize)) { printf("tok fail\n"); return; }
-  int32_t toks[64];
-  static const char* kText = "Lunch is on me today!";
-  int nt = tok.encode(kText, toks, 64);
-  printf("tokens(%d):", nt); for (int i=0;i<nt;i++) printf(" %d", (int)toks[i]); printf("\n");
   FlowModel* fm = (FlowModel*)PHONON_MALLOC(sizeof(FlowModel));
   MimiModel* mm = (MimiModel*)PHONON_MALLOC(sizeof(MimiModel));
+  if (!fm || !mm) { printf("model struct alloc fail\n"); return; }
   new (fm) FlowModel(); new (mm) MimiModel();
   if (!fm->init(&g, 0)) { printf("flow init fail\n"); return; }
   printf("flow ok psram free=%u KB cond %.5f %.5f %.5f\n",
-         (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)/1024), fm->cond[0], fm->cond[1], fm->cond[2]);
+         (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+         fm->cond[0], fm->cond[1], fm->cond[2]);
   if (!mm->init(&g)) { printf("mimi init fail\n"); return; }
-  printf("mimi ok psram free=%u KB\n", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)/1024));
-  float t_out[D], latent[LDIM], eos=0;
-  int64_t t0 = esp_timer_get_time();
-  if (!fm->prefill(toks, nt, t_out)) { printf("prefill fail\n"); return; }
-  printf("prefill %lld ms, t_out=[%.5f %.5f %.5f %.5f]\n",
-         (long long)((esp_timer_get_time()-t0)/1000), t_out[0], t_out[1], t_out[2], t_out[3]);
+  printf("mimi ok psram free=%u KB\n",
+         (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+  esp_err_t verr = volume_init();
+  if (verr != ESP_OK) {
+    printf("[audio] volume ADC init failed: %s\n", esp_err_to_name(verr));
+  } else {
+    printf("[audio] volume pot GPIO4 (ADC1_CH3) ready\n");
+  }
+  printf("[ready] Phonon TTS interactive mode. Send a text line.\n");
+  fflush(stdout);
   uint64_t rng = 12345;
-  int frame_budget = (int)ceilf(((float)nt / 3.f + 2.f) * 12.5f);
-  int words = 0; bool inw = false;
-  for (const char* p = kText; *p; p++) {
-    char c = *p;
-    bool wc = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '\'';
-    if (wc) { if (!inw) { words++; inw = true; } } else inw = false;
-  }
-  int frames_after_eos = (words <= 4) ? 3 : 1;
-  printf("text=\"%s\" words=%d frames_after_eos=%d\n", kText, words, frames_after_eos);
-  int countdown = -1;
-  static int16_t* pcm_store = (int16_t*)heap_caps_malloc(256 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!pcm_store) { printf("pcm_store alloc fail\n"); return; }
-  printf("PCM_START\n");
-  fflush(stdout);
-  int emitted = 0;
-  int stored = 0;
-  for (int f = 0; f < frame_budget; f++) {
-    int64_t tf = esp_timer_get_time();
-    float lat[LDIM];
-    fm->step(f == 0 ? nullptr : latent, f == 0 ? t_out : nullptr, t_out, lat, &eos, 0.f, &rng);
-    memcpy(latent, lat, sizeof(latent));
-    int64_t tm = esp_timer_get_time();
-    float frame[FRAME_SAMPLES];
-    mm->decode_frame(latent, fm->emb_mean, fm->emb_std, frame);
-    int64_t td = esp_timer_get_time();
-    printf("frame %d flow_ms=%lld mimi_ms=%lld eos=%.3f\n",
-           f, (long long)((tm-tf)/1000), (long long)((td-tm)/1000), eos);
-    static int16_t pcm16[FRAME_SAMPLES];
-    for (int i = 0; i < FRAME_SAMPLES; i++) {
-      float v = frame[i];
-      int gi = emitted * FRAME_SAMPLES + i;
-      if (gi < 480) { float tt = (float)gi / 480.f; v *= 0.5f - 0.5f * cosf(3.14159265f * tt); }
-      if (v > 1.f) v = 1.f;
-      if (v < -1.f) v = -1.f;
-      pcm16[i] = (int16_t)(v * 32767.f);
+  char line[512];
+  while (1) {
+    if (read_serial_line(line, sizeof(line)) <= 0) {
+      printf("[ready]\n");
+      fflush(stdout);
+      continue;
     }
-    if (stored + FRAME_SAMPLES <= 131072) {
-      memcpy(pcm_store + stored, pcm16, FRAME_SAMPLES * 2);
-      stored += FRAME_SAMPLES;
+    char norm[300];
+    int nn = normalize_text(line, norm, sizeof(norm));
+    if (nn <= 0) {
+      printf("[ready]\n");
+      fflush(stdout);
+      continue;
     }
-    emitted++;
-    bool is_eos = eos > 4.0f;
-    bool stop;
-    if (is_eos && countdown < 0) countdown = frames_after_eos;
-    if (countdown < 0) stop = false;
-    else if (countdown == 0) stop = true;
-    else { countdown--; stop = false; }
-    if (stop) break;
-    vTaskDelay(1); // yield to IDLE0 so the task watchdog is fed
-  }
-  printf("PCM_DONE samples=%d\n", stored);
-  fflush(stdout);
-  {
-    const esp_partition_t* pp = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x41, "pcm");
-    if (pp) {
-      uint32_t hdr[2] = {0x50434D31u, (uint32_t)stored};
-      size_t total = 8 + (size_t)stored * 2;
-      size_t erase_len = (total + 4095) & ~(size_t)4095;
-      esp_err_t e1 = esp_partition_erase_range(pp, 0, erase_len);
-      esp_err_t e2 = esp_partition_write(pp, 0, hdr, 8);
-      esp_err_t e3 = esp_partition_write(pp, 8, pcm_store, (size_t)stored * 2);
-      printf("PCM_STORED samples=%d part=0x%lx errs=%d,%d,%d\n", stored, (unsigned long)pp->address, (int)e1, (int)e2, (int)e3);
-    } else {
-      printf("pcm partition not found\n");
+    printf("[rx] %s\n", norm);
+    fflush(stdout);
+    SynthChunk chunks[32];
+    int nchunks = build_chunks(norm, tok, chunks, 32);
+    if (nchunks <= 0) {
+      printf("[error] could not tokenize text\n[ready]\n");
+      fflush(stdout);
+      continue;
     }
+    printf("[msg] %d chunk%s\n", nchunks, nchunks == 1 ? "" : "s");
+    fflush(stdout);
+    for (int c = 0; c < nchunks; c++) {
+      synth_and_play_chunk(chunks[c], fm, mm, c + 1, nchunks, &rng);
+    }
+    printf("[ready] Phonon TTS interactive mode.\n");
+    fflush(stdout);
   }
-  if (stored > 0) speaker_play(pcm_store, stored);
-  printf("done\n");
 }
