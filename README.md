@@ -52,3 +52,4 @@ esptool --port /dev/tty.usbmodem* --baud 921600 write_flash \
 - `phonon_idf/` — ESP-IDF app (recommended)
 - `phonon_esp32/` — Arduino bring-up + custom partition table
 - `*.wav` — captured previews / host references
+- `.agents/` — agent setup → download → build → flash guide, PCM extraction script, and hardware notes
