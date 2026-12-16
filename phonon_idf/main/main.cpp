@@ -31,6 +31,16 @@ static constexpr gpio_num_t kI2sBclkGpio = GPIO_NUM_7;
 static constexpr gpio_num_t kI2sLrcGpio  = GPIO_NUM_6;
 static constexpr gpio_num_t kI2sDinGpio  = GPIO_NUM_5;
 static i2s_chan_handle_t s_i2s_tx = nullptr;
+static bool s_i2s_enabled = false;
+
+// Audio conditioning (ported from esp32-radio-max98357a): keep the tiny
+// speaker/amp clean and prevent clipping/distortion at high pot settings.
+static constexpr int kVolumeMaxPct = 60;       // pot fully right -> 60% software volume
+static constexpr int kDefaultVolumePct = 13;   // fallback if pot/ADC unavailable
+static constexpr int kVolumeRampStepPct = 2;   // per 256-sample chunk (~10.7 ms)
+static constexpr int kBassCutHz = 180;         // one-pole high-pass; 0 disables
+static constexpr int kLimitCeilingPct = 60;    // soft limiter peak ceiling (% FS)
+static constexpr int kLimitReleasePct = 2;     // limiter recovery per chunk
 
 // HW-233 potentiometer wiper on GPIO4 (ADC1 channel 3) controls playback volume.
 static constexpr adc_unit_t kVolumeAdcUnit = ADC_UNIT_1;
@@ -57,10 +67,8 @@ static esp_err_t volume_init(void) {
   return err;
 }
 
-// Returns perceptual gain 0..1 from the averaged wiper ADC value.
-static float volume_read_gain(int* raw_out) {
-  if (raw_out) *raw_out = 0;
-  if (!s_volume_adc) return 1.0f;
+static int volume_read_raw(void) {
+  if (!s_volume_adc) return -1;
   int sum = 0, cnt = 0;
   for (int i = 0; i < 4; i++) {
     int raw = 0;
@@ -69,103 +77,159 @@ static float volume_read_gain(int* raw_out) {
       cnt++;
     }
   }
-  if (!cnt) return 1.0f;
-  int avg = sum / cnt;
-  if (raw_out) *raw_out = avg;
-  float x = (float)avg / 4095.0f;
-  if (x < 0.01f) x = 0.0f;
-  if (x > 0.99f) x = 1.0f;
-  return x * x;
+  return cnt ? (sum / cnt) : -1;
 }
 
-static esp_err_t speaker_init(void) {
-  if (s_i2s_tx) return ESP_OK;
-  i2s_chan_config_t chan_cfg = {};
-  chan_cfg.id = I2S_NUM_0;
-  chan_cfg.role = I2S_ROLE_MASTER;
-  chan_cfg.dma_desc_num = 6;
-  chan_cfg.dma_frame_num = 240;
-  chan_cfg.auto_clear_after_cb = true;
-  esp_err_t err = i2s_new_channel(&chan_cfg, &s_i2s_tx, nullptr);
-  if (err != ESP_OK) return err;
+static int pot_raw_to_volume_pct(int raw) {
+  if (raw < 0) return kDefaultVolumePct;
+  int pct = (raw * kVolumeMaxPct + 2047) / 4095;
+  if (pct <= 1) pct = 0; // bottom of the pot travel mutes
+  return pct;
+}
 
-  i2s_std_config_t std_cfg = {};
-  std_cfg.clk_cfg.sample_rate_hz = SAMPLE_RATE;
-  std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
-  std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
-  std_cfg.clk_cfg.bclk_div = 8;
-  std_cfg.slot_cfg.data_bit_width = I2S_DATA_BIT_WIDTH_16BIT;
-  std_cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO;
-  std_cfg.slot_cfg.slot_mode = I2S_SLOT_MODE_STEREO;
-  std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
-  std_cfg.slot_cfg.ws_width = 16;
-  std_cfg.slot_cfg.ws_pol = false;
-  std_cfg.slot_cfg.bit_shift = true;
-  std_cfg.slot_cfg.left_align = true;
-  std_cfg.slot_cfg.big_endian = false;
-  std_cfg.slot_cfg.bit_order_lsb = false;
-  std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
-  std_cfg.gpio_cfg.bclk = kI2sBclkGpio;
-  std_cfg.gpio_cfg.ws = kI2sLrcGpio;
-  std_cfg.gpio_cfg.dout = kI2sDinGpio;
-  std_cfg.gpio_cfg.din = I2S_GPIO_UNUSED;
-  std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
-  std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
-  std_cfg.gpio_cfg.invert_flags.ws_inv = false;
+static esp_err_t speaker_start(void) {
+  if (s_i2s_tx && s_i2s_enabled) return ESP_OK;
+  if (!s_i2s_tx) {
+    i2s_chan_config_t chan_cfg = {};
+    chan_cfg.id = I2S_NUM_0;
+    chan_cfg.role = I2S_ROLE_MASTER;
+    chan_cfg.dma_desc_num = 6;
+    chan_cfg.dma_frame_num = 240;
+    chan_cfg.auto_clear_after_cb = true;
+    esp_err_t err = i2s_new_channel(&chan_cfg, &s_i2s_tx, nullptr);
+    if (err != ESP_OK) return err;
 
-  err = i2s_channel_init_std_mode(s_i2s_tx, &std_cfg);
-  if (err != ESP_OK) {
-    i2s_del_channel(s_i2s_tx);
-    s_i2s_tx = nullptr;
+    i2s_std_config_t std_cfg = {};
+    std_cfg.clk_cfg.sample_rate_hz = SAMPLE_RATE;
+    std_cfg.clk_cfg.clk_src = I2S_CLK_SRC_DEFAULT;
+    std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+    std_cfg.clk_cfg.bclk_div = 8;
+    std_cfg.slot_cfg.data_bit_width = I2S_DATA_BIT_WIDTH_16BIT;
+    std_cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO;
+    std_cfg.slot_cfg.slot_mode = I2S_SLOT_MODE_STEREO;
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+    std_cfg.slot_cfg.ws_width = 16;
+    std_cfg.slot_cfg.ws_pol = false;
+    std_cfg.slot_cfg.bit_shift = true;
+    std_cfg.slot_cfg.left_align = true;
+    std_cfg.slot_cfg.big_endian = false;
+    std_cfg.slot_cfg.bit_order_lsb = false;
+    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.bclk = kI2sBclkGpio;
+    std_cfg.gpio_cfg.ws = kI2sLrcGpio;
+    std_cfg.gpio_cfg.dout = kI2sDinGpio;
+    std_cfg.gpio_cfg.din = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.invert_flags.mclk_inv = false;
+    std_cfg.gpio_cfg.invert_flags.bclk_inv = false;
+    std_cfg.gpio_cfg.invert_flags.ws_inv = false;
+
+    err = i2s_channel_init_std_mode(s_i2s_tx, &std_cfg);
+    if (err != ESP_OK) {
+      i2s_del_channel(s_i2s_tx);
+      s_i2s_tx = nullptr;
+      return err;
+    }
   }
-  return err;
+  esp_err_t err = i2s_channel_enable(s_i2s_tx);
+  if (err != ESP_OK) return err;
+  s_i2s_enabled = true;
+  return ESP_OK;
 }
 
-// Play 24 kHz mono int16 PCM through MAX98357A; each sample is duplicated on
-// left and right slots so either channel selection / mixed mode works.
+// Play 24 kHz mono int16 PCM through MAX98357A; each processed sample is
+// duplicated on left/right slots so either channel selection works.
 static void speaker_play(const int16_t* pcm, int samples) {
   printf("[audio] starting I2S playback: %d samples (%.2f s), BCLK=GPIO%d LRC=GPIO%d DIN=GPIO%d\n",
          samples, (float)samples / (float)SAMPLE_RATE,
          (int)kI2sBclkGpio, (int)kI2sLrcGpio, (int)kI2sDinGpio);
   fflush(stdout);
-  esp_err_t err = speaker_init();
+  esp_err_t err = speaker_start();
   if (err != ESP_OK) {
-    printf("[audio] I2S init failed: %s\n", esp_err_to_name(err));
+    printf("[audio] I2S start failed: %s\n", esp_err_to_name(err));
     return;
   }
-  err = i2s_channel_enable(s_i2s_tx);
-  if (err != ESP_OK) {
-    printf("[audio] I2S enable failed: %s\n", esp_err_to_name(err));
-    i2s_del_channel(s_i2s_tx);
-    s_i2s_tx = nullptr;
-    return;
+
+  int pot_filtered = volume_read_raw();
+  int vol_target = pot_raw_to_volume_pct(pot_filtered);
+  int vol_smooth = vol_target;
+  printf("[audio] volume pot GPIO4 raw=%d volume=%d%% (max %d%%)\n",
+         pot_filtered < 0 ? 0 : pot_filtered, vol_smooth, kVolumeMaxPct);
+
+  int32_t hp_a14 = 0;
+  if (kBassCutHz > 0) {
+    float rc = 1.0f / (2.0f * 3.14159265f * (float)kBassCutHz);
+    float a = rc / (rc + 1.0f / (float)SAMPLE_RATE);
+    hp_a14 = (int32_t)(a * 16384.0f);
   }
-  esp_err_t verr = volume_init();
-  if (verr != ESP_OK) {
-    printf("[audio] volume ADC init failed: %s (using full volume)\n", esp_err_to_name(verr));
-  }
-  int pot_raw = 0;
-  float gain = volume_read_gain(&pot_raw);
-  printf("[audio] volume pot GPIO4 raw=%d gain=%.2f\n", pot_raw, gain);
+  int32_t hp_y = 0, hp_xprev = 0;
+  int32_t lim_gain = 100;
+  const int32_t ceiling = kLimitCeilingPct * 32768 / 100;
 
   static int16_t stereo_buf[256 * 2];
+  static int16_t mono_buf[256];
   int64_t t0 = esp_timer_get_time();
   int off = 0;
   int chunk_idx = 0;
   bool ok = true;
   while (off < samples) {
-    if ((chunk_idx & 31) == 0 && chunk_idx > 0) {
-      float target = volume_read_gain(nullptr);
-      gain += (target - gain) * 0.5f;
+    if ((chunk_idx % 5) == 0 && chunk_idx > 0) {
+      int raw = volume_read_raw();
+      if (raw >= 0) {
+        pot_filtered = (pot_filtered < 0) ? raw : pot_filtered + (raw - pot_filtered) / 8;
+        vol_target = pot_raw_to_volume_pct(pot_filtered);
+      }
     }
-    int32_t gain_q15 = (int32_t)(gain * 32768.0f + 0.5f);
+    // Smooth volume ramp (~2% per 10 ms chunk) to avoid zipper noise.
+    if (vol_smooth < vol_target) {
+      vol_smooth += kVolumeRampStepPct;
+      if (vol_smooth > vol_target) vol_smooth = vol_target;
+    } else if (vol_smooth > vol_target) {
+      vol_smooth -= kVolumeRampStepPct;
+      if (vol_smooth < vol_target) vol_smooth = vol_target;
+    }
+    int32_t vol_q15 = (int32_t)(vol_smooth * 32768 / 100);
+
     int n = samples - off;
     if (n > 256) n = 256;
+
+    // Pass 1: 180 Hz bass cut + software volume, track chunk peak.
+    int32_t peak = 1;
     for (int i = 0; i < n; i++) {
-      int32_t v = ((int32_t)pcm[off + i] * gain_q15) >> 15;
-      if (v > 32767) v = 32767;
-      if (v < -32768) v = -32768;
-      int16_t s = (int16_t)v;
+      int32_t sv = pcm[off + i];
+      if (hp_a14 != 0) {
+        int32_t t = hp_y + sv - hp_xprev;
+        int32_t y = (t * hp_a14) >> 14;
+        hp_y = y;
+        hp_xprev = sv;
+        sv = y;
+      }
+      if (vol_smooth < 100) sv = (sv * vol_q15) >> 15;
+      if (sv > 32767) sv = 32767;
+      if (sv < -32768) sv = -32768;
+      mono_buf[i] = (int16_t)sv;
+      int32_t a = sv < 0 ? -sv : sv;
+      if (a > peak) peak = a;
+    }
+
+    // Smooth limiter: instant attack, slow release, caps peaks at ceiling.
+    if (peak > ceiling) {
+      int32_t needed = (ceiling * 100) / peak;
+      if (needed < 1) needed = 1;
+      if (needed < lim_gain) lim_gain = needed;
+      else if (lim_gain < 100) {
+        lim_gain += kLimitReleasePct;
+        if (lim_gain > 100) lim_gain = 100;
+      }
+    } else if (lim_gain < 100) {
+      lim_gain += kLimitReleasePct;
+      if (lim_gain > 100) lim_gain = 100;
+    }
+
+    // Pass 2: apply limiter and duplicate mono sample to L/R slots.
+    for (int i = 0; i < n; i++) {
+      int32_t sv = mono_buf[i];
+      if (lim_gain < 100) sv = (sv * lim_gain) / 100;
+      int16_t s = (int16_t)sv;
       stereo_buf[2 * i] = s;
       stereo_buf[2 * i + 1] = s;
     }
@@ -195,14 +259,10 @@ static void speaker_play(const int16_t* pcm, int samples) {
         break;
     }
   }
-  i2s_channel_disable(s_i2s_tx);
-  i2s_del_channel(s_i2s_tx);
-  s_i2s_tx = nullptr;
   printf("[audio] playback %s in %lld ms\n", ok ? "done" : "failed",
          (long long)((esp_timer_get_time() - t0) / 1000));
   fflush(stdout);
 }
-
 
 struct SynthChunk {
   int32_t tokens[32];
@@ -452,6 +512,13 @@ extern "C" void app_main(void) {
     printf("[audio] volume ADC init failed: %s\n", esp_err_to_name(verr));
   } else {
     printf("[audio] volume pot GPIO4 (ADC1_CH3) ready\n");
+  }
+  esp_err_t sierr = speaker_start();
+  if (sierr != ESP_OK) {
+    printf("[audio] I2S start failed: %s\n", esp_err_to_name(sierr));
+  } else {
+    printf("[audio] I2S clocks running (BCLK=GPIO%d LRC=GPIO%d DIN=GPIO%d)\n",
+           (int)kI2sBclkGpio, (int)kI2sLrcGpio, (int)kI2sDinGpio);
   }
   printf("[ready] Phonon TTS interactive mode. Send a text line.\n");
   fflush(stdout);

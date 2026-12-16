@@ -68,7 +68,9 @@ Audio is 24 kHz mono 16-bit, sent as stereo I2S with the same sample on left and
 | GND | GND |
 | OUT (wiper) | GPIO4 (ADC1_CH3) |
 
-The wiper sets playback volume (0–100%, squared for a more even taper) and is read live during playback. Pin/channel constants are also at the top of `phonon_idf/main/main.cpp`.
+The wiper sets playback volume (0–60% max, smoothed/ramped to avoid zipper noise) and is read live during playback. Playback also applies a **180 Hz one-pole bass cut** and a **soft peak limiter** (60% ceiling), ported from `esp32-radio-max98357a`, to keep the small amp/speaker clean and avoid clipping or cone excursion. Pin/channel constants and DSP settings are at the top of `phonon_idf/main/main.cpp`.
+
+> Tip for cleanest sound on MAX98357A: tie **GAIN → VIN** (3 dB) if you can; floating is 9 dB, and GND is 15 dB (loudest/noisiest). Keep the 5 V supply stiff (a 470 µF capacitor across VIN/GND helps at high volume).
 
 ## 💬 Interactive TUI (type & send messages)
 
