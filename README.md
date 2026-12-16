@@ -10,6 +10,7 @@ A C++ port of [Phonon 4.5M](https://huggingface.co/gradium/phonon-4.5m-en-9voice
 - 🔌 ESP-IDF app (`phonon_idf/`) + Arduino sketch (`phonon_esp32/`)
 - 💾 Model mapped straight from a 12 MB flash partition; PCM written to a 1 MB `pcm` partition
 - 🧠 8 MB octal PSRAM must run at **40 MHz** on this board — 80 MHz was unstable and corrupted memory
+- ⚡ Optimized two-core engine: register-blocked/hand-scheduled kernels, fast table-based GELU/RoPE/softmax math, parallel projections/attention/convolutions (~7× faster)
 
 ## 🎧 Preview
 
@@ -19,13 +20,15 @@ All WAVs are 24 kHz mono 16-bit — click ▶️ or play locally:
 afplay esp32_i_finished_the_work_go_ahead.wav
 ```
 
-| 🗣️ Text | ▶️ Play | ⏱️ Audio | 🔌 On ESP32-S3 |
+| 🗣️ Text | ▶️ Play | ⏱️ Audio | 🔌 On ESP32-S3 (initial port) |
 |---|---|---:|---:|
 | I finished the work! Go ahead! | [▶️ Play](esp32_i_finished_the_work_go_ahead.wav) | 2.08 s | ~210 s |
 | The coffee is ready! | [▶️ Play](esp32_the_coffee_is_ready.wav) | 1.84 s | ~181 s |
 | Oops, wrong button! | [▶️ Play](esp32_oops_wrong_button.wav) | 1.84 s | ~182 s |
 | The cat is plotting again! | [▶️ Play](esp32_the_cat_is_plotting_again.wav) | 1.76 s | ~173 s |
 | Lunch is on me today! | [▶️ Play](esp32_lunch_is_on_me_today.wav) | 1.68 s | ~163 s |
+
+> 🚀 **Performance (optimized engine):** generating “Lunch is on me today!” (21 frames, 1.68 s audio) now takes **~22 s** from the first PCM frame on the ESP32-S3, down from ~163 s — about **7.4× faster** (~0.07× real time, ~0.9–1.1 s per 80 ms frame). The table keeps the initial port's timings for comparison with the captured WAVs.
 
 ## 🚀 Quick start
 
@@ -44,7 +47,7 @@ esptool --port /dev/tty.usbmodem* --baud 921600 write_flash \
   0x300000 model.q8.gguf
 ```
 
-⚡ ESP32-S3 runs this at roughly **0.01× real time** (~6–9 s per 80 ms frame), so it is an offline/demo port rather than a live voice assistant.
+⚡ The optimized ESP32-S3 engine runs at roughly **0.07× real time** (~0.9–1.1 s per 80 ms frame): still an offline/demo port rather than a live voice assistant, but ~7× faster than the initial port.
 
 ## 📁 Layout
 
